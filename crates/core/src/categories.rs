@@ -349,18 +349,61 @@ pub fn file(
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO post_categories
-             (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'classifier')
          ON CONFLICT(post_id) DO UPDATE SET
            category_id   = excluded.category_id,
            confidence    = excluded.confidence,
            score         = excluded.score,
            model         = excluded.model,
            taxonomy_hash = excluded.taxonomy_hash,
-           classified_at = excluded.classified_at",
+           classified_at = excluded.classified_at,
+           source        = 'classifier'
+         -- The user's own filing is never overwritten by a run. Runs already
+         -- skip manual rows when choosing candidates; this is the second lock,
+         -- so no future caller can defeat the first one by accident.
+         WHERE post_categories.source <> 'manual'",
         params![post_id, category_id, confidence, score, model, taxonomy_hash, crate::now()],
     )?;
     Ok(())
+}
+
+/// File a post by hand.
+///
+/// The verdict carries no confidence, score, model or taxonomy hash on
+/// purpose: those describe a model's reasoning, and this row is a decision.
+/// What earns it is `source = 'manual'`, which every classifier selection
+/// query treats as settled.
+pub fn file_manual(conn: &Connection, post_id: &str, category_id: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)",
+        params![category_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(Error::invalid("that folder no longer exists"));
+    }
+    conn.execute(
+        "INSERT INTO post_categories
+             (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
+         VALUES (?1, ?2, NULL, NULL, 'manual', NULL, ?3, 'manual')
+         ON CONFLICT(post_id) DO UPDATE SET
+           category_id   = excluded.category_id,
+           confidence    = NULL,
+           score         = NULL,
+           model         = 'manual',
+           taxonomy_hash = NULL,
+           classified_at = excluded.classified_at,
+           source        = 'manual'",
+        params![post_id, category_id, crate::now()],
+    )?;
+    Ok(())
+}
+
+/// Remove a post's filing, manual or machine, so the next run asks again.
+pub fn unfile(conn: &Connection, post_id: &str) -> Result<bool> {
+    let removed = conn.execute("DELETE FROM post_categories WHERE post_id = ?1", params![post_id])?;
+    Ok(removed > 0)
 }
 
 fn next_id(conn: &Connection) -> Result<String> {
@@ -411,6 +454,64 @@ mod tests {
         let again = list(&conn).unwrap();
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].label, "Cherries");
+    }
+
+    #[test]
+    fn a_manual_filing_outranks_a_later_classifier_verdict() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source) VALUES ('p1', 'hi', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        create(&conn, None, "AI", "").unwrap();
+        create(&conn, None, "Books", "").unwrap();
+        let folders = list(&conn).unwrap();
+        let ai = folders.iter().find(|c| c.label == "AI").unwrap().id.clone();
+        let books = folders.iter().find(|c| c.label == "Books").unwrap().id.clone();
+
+        file_manual(&conn, "p1", &ai).unwrap();
+        let (category, source): (String, String) = conn
+            .query_row(
+                "SELECT category_id, source FROM post_categories WHERE post_id = 'p1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(category, ai);
+        assert_eq!(source, "manual");
+
+        // The classifier may still run over the library; its upsert must not
+        // move a row the user placed.
+        file(&conn, "p1", &books, Some(0.9), None, "jev-x", "hash").unwrap();
+        let after: String = conn
+            .query_row(
+                "SELECT category_id FROM post_categories WHERE post_id = 'p1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, ai);
+
+        // Clearing it makes the post pending again, so a run picks it up.
+        assert!(unfile(&conn, "p1").unwrap());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM post_categories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        file(&conn, "p1", &books, Some(0.9), None, "jev-x", "hash").unwrap();
+    }
+
+    #[test]
+    fn filing_into_a_folder_that_is_gone_is_a_clean_error() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source) VALUES ('p1', 'hi', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        let err = file_manual(&conn, "p1", "c9999").unwrap_err();
+        assert!(err.to_string().contains("no longer exists"), "{err}");
     }
 
     #[test]

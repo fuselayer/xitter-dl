@@ -115,6 +115,13 @@ to rename. Each folder is a name plus a sentence saying what belongs in it —
 the sentence is what the classifier reads, so write it as the boundary between
 that folder and its neighbours.
 
+To file one post by hand, **Ctrl-click** (or Cmd-click) its row. A small dialog
+lists the folders — type to filter, arrows and Enter to pick, or type a name
+that does not exist yet and it is created at the root and used. A post filed
+this way says so on the row and is left alone by later classification runs; the
+dialog's **Remove from folder** puts it back in the queue. Ctrl-click the row
+again to move it somewhere else.
+
 ### Classification (optional)
 
 **Settings → Classification** takes a provider, a model, a requests-per-minute

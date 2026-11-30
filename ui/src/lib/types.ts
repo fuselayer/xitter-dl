@@ -176,6 +176,16 @@ export interface PostView extends Tweet {
    */
   removedAt: number | null;
   source: string;
+  /** The folder this post was filed in, with its full path, or null. */
+  filed: Filed | null;
+}
+
+export interface Filed {
+  categoryId: string;
+  /** `Parent / Child`, resolved by the backend so a row can name its folder. */
+  path: string;
+  /** True when the user filed it by hand; a run never re-asks those. */
+  manual: boolean;
 }
 
 export interface SearchHit {

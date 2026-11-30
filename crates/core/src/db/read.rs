@@ -22,7 +22,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::error::Result;
-use crate::model::{MediaBlob, PostView, Tweet};
+use crate::model::{Filed, MediaBlob, PostView, Tweet};
 use crate::x;
 
 /// Rebuild a [`Tweet`] from a stored `raw_tweet` column.
@@ -63,6 +63,7 @@ fn row_to_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<PostView>> {
         last_seen_at: row.get(3)?,
         removed_at: row.get(4)?,
         source: row.get(5)?,
+        filed: None,
     }))
 }
 
@@ -85,6 +86,7 @@ pub fn get_post(conn: &Connection, id: &str) -> Result<Option<PostView>> {
 
     if let Some(view) = found.as_mut() {
         attach_blobs(conn, std::slice::from_mut(view))?;
+        attach_filed(conn, std::slice::from_mut(view))?;
     }
     Ok(found)
 }
@@ -140,6 +142,73 @@ pub fn attach_blobs(conn: &Connection, posts: &mut [PostView]) -> Result<()> {
         fill_blobs(&mut post.tweet, &blobs);
     }
     Ok(())
+}
+
+/// Attach the folder each post was filed in, with its full path.
+///
+/// One extra query per page plus the (tiny) folder table, rather than a
+/// recursive CTE joined into every row: the tree is tens of rows and the page
+/// is sixty, so building paths in memory is both cheaper and easier to read.
+pub fn attach_filed(conn: &Connection, posts: &mut [PostView]) -> Result<()> {
+    if posts.is_empty() {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare("SELECT id, parent_id, label FROM categories")?;
+    let mut rows = stmt.query([])?;
+    let mut tree: HashMap<String, (Option<String>, String)> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        tree.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+    }
+    drop(rows);
+    drop(stmt);
+    if tree.is_empty() {
+        return Ok(());
+    }
+
+    let ids: Vec<String> = posts.iter().map(|p| p.tweet.id.clone()).collect();
+    let mut filed: HashMap<String, Filed> = HashMap::new();
+    for chunk in ids.chunks(400) {
+        let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT post_id, category_id, source FROM post_categories WHERE post_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(row) = rows.next()? {
+            let post_id: String = row.get(0)?;
+            let category_id: String = row.get(1)?;
+            let source: Option<String> = row.get(2)?;
+            filed.insert(
+                post_id,
+                Filed {
+                    path: path_of(&tree, &category_id),
+                    manual: source.as_deref() == Some("manual"),
+                    category_id,
+                },
+            );
+        }
+    }
+
+    for post in posts.iter_mut() {
+        post.filed = filed.remove(&post.tweet.id);
+    }
+    Ok(())
+}
+
+/// `Parent / Child` for a folder id, stopping rather than looping if the tree
+/// somehow contains a cycle.
+fn path_of(tree: &HashMap<String, (Option<String>, String)>, id: &str) -> String {
+    let mut parts = Vec::new();
+    let mut cursor = Some(id.to_string());
+    for _ in 0..32 {
+        let Some(current) = cursor.take() else { break };
+        let Some((parent, label)) = tree.get(&current) else { break };
+        parts.push(label.clone());
+        cursor = parent.clone();
+    }
+    parts.reverse();
+    parts.join(" / ")
 }
 
 /// Every media URL a tweet can show: its own, its quoted post's, and the profile
@@ -252,6 +321,7 @@ pub fn list_bookmarks_in(
     drop(stmt);
 
     attach_blobs(conn, &mut out)?;
+    attach_filed(conn, &mut out)?;
     Ok(out)
 }
 

@@ -8,6 +8,7 @@
   import Categories from './lib/Categories.svelte';
   import Settings from './lib/Settings.svelte';
   import CategoryTabs from './lib/CategoryTabs.svelte';
+  import TagModal from './lib/TagModal.svelte';
   import * as api from './lib/api';
   import {
     applyTheme,
@@ -62,6 +63,15 @@
   // Any control outside the rail can ask the connection panel to open its code;
   // bumping this counter is the whole protocol.
   let connectSignal = $state(0);
+
+  /**
+   * The post the ctrl-click tagger is open for.
+   *
+   * Ctrl (or Cmd) plus a click on a row is the shortcut because it is the one
+   * modifier a reader does not already use inside the app: a plain click is
+   * inert here, and a click on a link or a button must keep doing its own job.
+   */
+  let tagging = $state<PostView | null>(null);
 
   // The window-spanning scroller, so the "Bookmarks" rail item can double as
   // scroll-to-top the way X's own nav items do.
@@ -121,6 +131,41 @@
     } finally {
       loading = false;
     }
+  }
+
+  /**
+   * Ctrl-click a row to file it.
+   *
+   * Anything inside the row that is already a control keeps its behaviour:
+   * links, action buttons, media players and the search field are not
+   * shortcuts for the tagger.
+   */
+  function maybeTag(event: MouseEvent, post: PostView) {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('a, button, input, textarea, video, audio')) return;
+    event.preventDefault();
+    tagging = post;
+  }
+
+  /** Splice the re-read row in, and keep the folder counts honest. */
+  function onFiled(view: PostView) {
+    const at = posts.findIndex((p) => p.id === view.id);
+    if (at >= 0) posts[at] = view;
+    if (hits) {
+      const hit = hits.find((h) => h.post.id === view.id);
+      if (hit) hit.post = view;
+    }
+    // The strip and the rail both show folder counts, and a filing moves two
+    // of them; the rail re-reads on its own revision, so both move.
+    categoriesRevision += 1;
+    inferenceRevision += 1;
+    tagging = null;
+    // In a folder the list's membership may have just changed, and only SQL
+    // knows whether the new folder is the open one or below it. A reload is
+    // the honest answer here; patching in place would keep a row that no
+    // longer belongs to the folder on screen.
+    if (activeCategory) untrack(() => void refresh());
   }
 
   /** The next window, appended. Called by the sentinel and by "Load more". */
@@ -462,7 +507,7 @@
         </div>
       {:else}
         {#each list as post (post.id)}
-          <div class="row">
+          <div class="row" onclick={(e) => maybeTag(e, post)}>
             {#if snippetFor(post.id)}
               <Snippet snippet={snippetFor(post.id)!} />
             {/if}
@@ -548,6 +593,7 @@
         <section class="panel">
           <h3>Shortcuts</h3>
           <div class="keys">
+            <span class="keyrow"><kbd>Ctrl</kbd> + click File a post</span>
             <span class="keyrow"><kbd>/</kbd> Focus search</span>
             <span class="keyrow"><kbd>Esc</kbd> Clear search, close panels</span>
           </div>
@@ -567,6 +613,14 @@
       </div>
     </aside>
   </div>
+
+  {#if tagging}
+    <TagModal
+      post={tagging}
+      onClose={() => (tagging = null)}
+      onFiled={onFiled}
+    />
+  {/if}
 
   <Settings
     open={showSettings}

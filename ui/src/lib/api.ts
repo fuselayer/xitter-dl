@@ -76,6 +76,16 @@ export async function categoryDelete(id: string): Promise<Category[]> {
   return invoke<Category[]>('category_delete', { id });
 }
 
+/** File one post by hand. Returns the re-read row, ready to splice in. */
+export async function filePost(postId: string, categoryId: string): Promise<PostView> {
+  return invoke<PostView>('file_post', { postId, categoryId });
+}
+
+/** Take a post out of its folder so the classifier asks again. */
+export async function unfilePost(postId: string): Promise<PostView> {
+  return invoke<PostView>('unfile_post', { postId });
+}
+
 export async function getPost(id: string): Promise<PostView | null> {
   return invoke<PostView | null>('get_post', { id });
 }

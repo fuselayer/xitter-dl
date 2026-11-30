@@ -149,6 +149,16 @@
     {/if}
 
     <!--
+      Only a by-hand filing is named in the row. A classifier verdict is
+      already implied by the folder you are looking at, and printing the
+      folder on every row would turn the feed into a folder report; a manual
+      one is a decision the reader made and has to be able to spot.
+    -->
+    {#if post.filed?.manual}
+      <p class="note tag-note">Filed · {post.filed.path}</p>
+    {/if}
+
+    <!--
       The action bar appears in BOTH variants, because it does on X: a row in
       the bookmarks list carries the same Reply/Repost/Like/Views row as the
       focused post. Omitting it in the list would make the list look like a
@@ -245,6 +255,10 @@
     margin: 8px 0 0;
     font-size: 13px;
     line-height: 16px;
+    color: var(--text-secondary);
+  }
+
+  .tag-note {
     color: var(--text-secondary);
   }
 

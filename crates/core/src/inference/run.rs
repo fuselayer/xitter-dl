@@ -118,15 +118,20 @@ pub fn status(conn: &Connection, hash: &str, model: &str) -> Result<Status> {
         "SELECT COUNT(*) FROM bookmarks b
            JOIN posts p ON p.id = b.post_id
            LEFT JOIN post_categories pc ON pc.post_id = p.id
-          WHERE pc.post_id IS NULL
-             OR IFNULL(pc.taxonomy_hash, '') <> ?1
-             OR IFNULL(pc.model, '') <> ?2",
+          WHERE IFNULL(pc.source, 'classifier') <> 'manual'
+            AND (pc.post_id IS NULL
+                 OR IFNULL(pc.taxonomy_hash, '') <> ?1
+                 OR IFNULL(pc.model, '') <> ?2)",
         params![hash, model],
         |r| r.get(0),
     )?;
-    let last_at: Option<i64> = conn.query_row("SELECT MAX(classified_at) FROM post_categories", [], |r| {
-        r.get::<_, Option<i64>>(0)
-    })?;
+    // A manual filing is not a run; the panel's "last filed" stays about the
+    // classifier, or tagging a post would look like a run that never happened.
+    let last_at: Option<i64> = conn.query_row(
+        "SELECT MAX(classified_at) FROM post_categories WHERE IFNULL(source, 'classifier') <> 'manual'",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
     Ok(Status { total, filed, pending, last_at })
 }
 
@@ -442,10 +447,11 @@ fn select(conn: &Connection, force: bool, hash: &str, model: &str) -> Result<Vec
            JOIN posts p ON p.id = b.post_id
            LEFT JOIN posts q ON q.id = p.quoted_id
            LEFT JOIN post_categories pc ON pc.post_id = p.id
-          WHERE ?1 = 1
-             OR pc.post_id IS NULL
-             OR IFNULL(pc.taxonomy_hash, '') <> ?2
-             OR IFNULL(pc.model, '') <> ?3
+          WHERE IFNULL(pc.source, 'classifier') <> 'manual'
+            AND (?1 = 1
+                 OR pc.post_id IS NULL
+                 OR IFNULL(pc.taxonomy_hash, '') <> ?2
+                 OR IFNULL(pc.model, '') <> ?3)
           ORDER BY p.created_at DESC",
     )?;
     let mut rows = stmt.query(params![if force { 1 } else { 0 }, hash, model])?;
@@ -540,6 +546,38 @@ mod tests {
         assert_eq!(select(&conn, false, "abc", "jev-y").unwrap().len(), 1);
         // Force re-opens everything.
         assert_eq!(select(&conn, true, "abc", "jev-x").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_filing_the_user_made_is_never_selected_and_never_counted_pending() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::configure(&conn).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source) VALUES ('p1', 'hi', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO bookmarks (post_id, observed_at) VALUES ('p1', 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, label, criteria, created_at) VALUES ('c1', 'AI', '', 0)",
+            [],
+        )
+        .unwrap();
+        crate::categories::file_manual(&conn, "p1", "c1").unwrap();
+
+        // Pending means "a run would ask"; a manual row is not one, whatever
+        // the hash and model say.
+        let status = status(&conn, "whatever", "some-model").unwrap();
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.filed, 1);
+        // A manual filing is not a run, so it cannot move "last filed".
+        assert_eq!(status.last_at, None);
+
+        // Neither a plain pass nor `force` re-asks it.
+        assert!(select(&conn, false, "whatever", "some-model").unwrap().is_empty());
+        assert!(select(&conn, true, "whatever", "some-model").unwrap().is_empty());
     }
 
     #[test]

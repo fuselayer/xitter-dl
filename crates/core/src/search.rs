@@ -236,6 +236,7 @@ fn load_hits(
             last_seen_at: row.get(3)?,
             removed_at: row.get(4)?,
             source: row.get(5)?,
+            filed: None,
         });
         meta.push((score, matched, snippet));
     }
@@ -245,6 +246,7 @@ fn load_hits(
     // does — a hit list without its thumbnails would be a second, quieter
     // rendering rule.
     crate::db::read::attach_blobs(conn, &mut views)?;
+    crate::db::read::attach_filed(conn, &mut views)?;
 
     let out = views
         .into_iter()

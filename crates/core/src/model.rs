@@ -261,6 +261,20 @@ impl Tweet {
     }
 }
 
+/// Where a post sits in the user's folder tree.
+///
+/// `path` is resolved at read time so a row can name its folder without the
+/// window holding a second copy of the tree. A manual filing is the user's
+/// explicit decision: a classifier run never re-asks or overwrites one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Filed {
+    pub category_id: String,
+    /// `Parent / Child`, or the label alone at the root.
+    pub path: String,
+    pub manual: bool,
+}
+
 /// A `Tweet` plus the local, user-specific state we layer on top.
 ///
 /// Kept as a separate type from `Tweet` so that everything derived purely
@@ -295,6 +309,9 @@ pub struct PostView {
 
     /// `capture` | `file_import`
     pub source: String,
+
+    /// The folder this post was filed in, if any. `None` means unclassified.
+    pub filed: Option<Filed>,
 }
 
 #[cfg(test)]

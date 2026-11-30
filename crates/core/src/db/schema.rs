@@ -23,7 +23,7 @@
 //!    rather than a duplication.
 
 /// Increment when `MIGRATIONS` gains an entry.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// Migration 1 — the full initial schema.
 const M001_INITIAL: &str = r#"
@@ -329,9 +329,23 @@ CREATE TABLE post_categories (
 CREATE INDEX post_categories_category ON post_categories(category_id);
 "#;
 
+/// Migration 4 — a filing can be the user's or the model's.
+///
+/// `source` is what keeps a classifier run from overwriting a post the user
+/// placed by hand. The default covers every row written before this existed:
+/// they all came from a run.
+const M004_FILING_SOURCE: &str = r#"
+ALTER TABLE post_categories ADD COLUMN source TEXT NOT NULL DEFAULT 'classifier';
+"#;
+
 /// SQL batches, applied in order. Append only — never edit a shipped entry,
 /// because a database in the wild has already run it.
-pub const MIGRATIONS: &[&str] = &[M001_INITIAL, M002_MEDIA_BLOBS, M003_CATEGORIES];
+pub const MIGRATIONS: &[&str] = &[
+    M001_INITIAL,
+    M002_MEDIA_BLOBS,
+    M003_CATEGORIES,
+    M004_FILING_SOURCE,
+];
 
 #[cfg(test)]
 mod tests {

@@ -278,6 +278,35 @@ fn category_delete(state: State<'_, AppState>, id: String) -> Result<Vec<Categor
     categories::list(lib.conn()).map_err(err)
 }
 
+/// File one post into one folder by hand.
+///
+/// Returns the re-read view rather than an acknowledgement, so the window can
+/// patch the row it already has. Reloading the feed to learn which folder one
+/// click chose is the same mistake as reloading it for a capture patch.
+#[tauri::command]
+fn file_post(
+    state: State<'_, AppState>,
+    post_id: String,
+    category_id: String,
+) -> Result<PostView, String> {
+    let lib = state.reader()?;
+    categories::file_manual(lib.conn(), &post_id, &category_id).map_err(err)?;
+    read::get_post(lib.conn(), &post_id)
+        .map_err(err)?
+        .ok_or_else(|| "that post is no longer in the library".to_string())
+}
+
+/// Take a post out of whatever folder it is in, so the classifier will ask
+/// about it again.
+#[tauri::command]
+fn unfile_post(state: State<'_, AppState>, post_id: String) -> Result<PostView, String> {
+    let lib = state.reader()?;
+    categories::unfile(lib.conn(), &post_id).map_err(err)?;
+    read::get_post(lib.conn(), &post_id)
+        .map_err(err)?
+        .ok_or_else(|| "that post is no longer in the library".to_string())
+}
+
 // ── classifier ───────────────────────────────────────────────────────────────
 //
 // The UI never sees a key: it can set one, clear one, and learn that one
@@ -1002,6 +1031,8 @@ pub fn run() {
             category_update,
             category_move,
             category_delete,
+            file_post,
+            unfile_post,
             inference_config,
             inference_key_status,
             inference_save,
