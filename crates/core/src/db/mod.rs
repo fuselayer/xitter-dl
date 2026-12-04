@@ -34,6 +34,7 @@ impl Library {
         let mut conn = Connection::open(&path)?;
         configure(&conn)?;
         migrate(&mut conn)?;
+        write::backfill_article_search_docs(&conn)?;
 
         Ok(Self { conn, path: Some(path) })
     }

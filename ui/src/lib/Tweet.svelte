@@ -13,12 +13,13 @@
    * level of a quoted post, and a nested <Tweet> would need a circular import
    * to express something X itself does not do.
    */
-  import type { PostView } from './types';
+  import type { LightboxItem, PostView, Tweet as TweetModel } from './types';
   import Avatar from './Avatar.svelte';
   import Verified from './Verified.svelte';
   import TweetText from './TweetText.svelte';
   import TweetMedia from './TweetMedia.svelte';
   import TweetCard from './TweetCard.svelte';
+  import TweetArticle from './TweetArticle.svelte';
   import ActionBar from './ActionBar.svelte';
   import Icon from './Icon.svelte';
   import { formatDetailTimestamp, formatShortTimestamp, formatObservedSave } from './format';
@@ -29,6 +30,8 @@
     variant?: 'timeline' | 'detail';
     dragging?: boolean;
     onOpenLink?: (url: string) => void;
+    onOpenArticle?: (post: PostView, target: TweetModel, isQuoted: boolean) => void;
+    onOpenMedia?: (items: LightboxItem[], index: number) => void;
     onTag?: (post: PostView) => void;
     onRemoveTag?: (post: PostView, categoryId: string) => void;
     onDragHandleDown?: (event: PointerEvent, post: PostView) => void;
@@ -39,6 +42,8 @@
     variant = 'timeline',
     dragging = false,
     onOpenLink,
+    onOpenArticle,
+    onOpenMedia,
     onTag,
     onRemoveTag,
     onDragHandleDown,
@@ -112,16 +117,28 @@
       text={t.text}
       entities={t.entities}
       hasMedia={t.media.length > 0}
+      hasArticle={!!t.article}
       size={variant === 'detail' ? 'detail' : 'timeline'}
       clamp={variant === 'detail' ? 0 : 5}
       {onOpenLink}
     />
 
-    {#if t.media.length > 0}
-      <TweetMedia media={t.media} />
+    {#if t.article}
+      <TweetArticle
+        article={t.article}
+        onOpen={() => onOpenArticle?.(post, t, false)}
+      />
     {/if}
 
-    {#if t.card}
+    {#if t.media.length > 0}
+      <TweetMedia
+        media={t.media}
+        tweetUrl={`https://x.com/${t.author.handle}/status/${t.id}`}
+        {onOpenMedia}
+      />
+    {/if}
+
+    {#if t.card && !t.article}
       <TweetCard card={t.card} {onOpenLink} />
     {/if}
 
@@ -152,13 +169,25 @@
           text={t.quoted.text}
           entities={t.quoted.entities}
           hasMedia={t.quoted.media.length > 0}
+          hasArticle={!!t.quoted.article}
           size="timeline"
           clamp={3}
           expandable={false}
           {onOpenLink}
         />
+        {#if t.quoted.article}
+          <TweetArticle
+            article={t.quoted.article}
+            compact={true}
+            onOpen={() => t.quoted && onOpenArticle?.(post, t.quoted, true)}
+          />
+        {/if}
         {#if t.quoted.media.length > 0}
-          <TweetMedia media={t.quoted.media} />
+          <TweetMedia
+            media={t.quoted.media}
+            tweetUrl={`https://x.com/${t.quoted.author.handle}/status/${t.quoted.id}`}
+            {onOpenMedia}
+          />
         {/if}
       </div>
     {/if}

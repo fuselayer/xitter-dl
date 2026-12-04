@@ -28,6 +28,7 @@
   import { untrack } from 'svelte';
   import { UNFILED_FILTER, type Category, type ClassifyProgress, type InferenceView } from './types';
   import * as api from './api';
+  import Icon from './Icon.svelte';
   import { activePostDrag, flashedCategory } from './postDrag.svelte';
 
   interface Props {
@@ -72,10 +73,76 @@
   let draft = $state('');
   let confirmDelete = $state<string | null>(null);
 
-  const flat = $derived(tree(cats));
+  const COLLAPSE_KEY = 'xdl.collapsedFolders';
+  function loadCollapsed(): Set<string> {
+    try {
+      const raw = localStorage.getItem(COLLAPSE_KEY);
+      if (raw) return new Set(JSON.parse(raw) as string[]);
+    } catch {
+      /* ignore */
+    }
+    return new Set();
+  }
+  function saveCollapsed(set: Set<string>) {
+    try {
+      localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...set]));
+    } catch {
+      /* ignore */
+    }
+  }
+  let collapsedIds = $state<Set<string>>(loadCollapsed());
 
-  /** Children first, then a stable id tiebreak, so a redraw never reorders. */
-  function tree(list: Category[]): Array<{ cat: Category; depth: number }> {
+  const parentIds = $derived(
+    new Set(cats.map((c) => c.parentId).filter((id): id is string => id !== null)),
+  );
+
+  function toggleCollapse(id: string) {
+    const next = new Set(collapsedIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    collapsedIds = next;
+    saveCollapsed(next);
+  }
+
+  function expandAncestorsOf(targetId: string) {
+    const byId = new Map(cats.map((c) => [c.id, c]));
+    let cur = byId.get(targetId)?.parentId ?? null;
+    let changed = false;
+    const next = new Set(collapsedIds);
+    for (let i = 0; i < 32 && cur; i++) {
+      if (next.delete(cur)) changed = true;
+      cur = byId.get(cur)?.parentId ?? null;
+    }
+    if (changed) {
+      collapsedIds = next;
+      saveCollapsed(next);
+    }
+  }
+
+  $effect(() => {
+    if (active && active !== UNFILED_FILTER) {
+      untrack(() => expandAncestorsOf(active));
+    }
+  });
+
+  // Auto-expand a collapsed parent when hovering over it during a post drag.
+  $effect(() => {
+    const hoverId = draggingPost?.hoverId;
+    if (!hoverId || !parentIds.has(hoverId) || !collapsedIds.has(hoverId)) return;
+    const timer = setTimeout(() => {
+      const next = new Set(collapsedIds);
+      if (next.delete(hoverId)) {
+        collapsedIds = next;
+        saveCollapsed(next);
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  });
+
+  const flat = $derived(tree(cats, collapsedIds));
+
+  /** Children first, then a stable id tiebreak, skipping descendants of collapsed folders. */
+  function tree(list: Category[], collapsed: Set<string>): Array<{ cat: Category; depth: number }> {
     const byParent = new Map<string, Category[]>();
     for (const c of list) {
       const key = c.parentId ?? '';
@@ -90,7 +157,9 @@
     const walk = (parent: string, depth: number) => {
       for (const cat of byParent.get(parent) ?? []) {
         out.push({ cat, depth });
-        walk(cat.id, depth + 1);
+        if (!collapsed.has(cat.id)) {
+          walk(cat.id, depth + 1);
+        }
       }
     };
     walk('', 0);
@@ -629,8 +698,12 @@
       }}
     >
       <span class="name">Unfiled</span>
-      <span class="n">{unfiled}</span>
+      <span class="n" class:zero={unfiled === 0}>{unfiled}</span>
     </div>
+
+    {#if cats.length > 0}
+      <div class="divider" role="separator"></div>
+    {/if}
 
     {#each flat as r (r.cat.id)}
       {#if editing === r.cat.id}
@@ -690,6 +763,20 @@
           }}
         >
           {#if r.depth > 0}<span class="twig" aria-hidden="true"></span>{/if}
+          {#if parentIds.has(r.cat.id)}
+            <button
+              type="button"
+              class="chevron"
+              class:open={!collapsedIds.has(r.cat.id)}
+              title={collapsedIds.has(r.cat.id) ? 'Expand subfolders' : 'Collapse subfolders'}
+              onclick={(e) => {
+                e.stopPropagation();
+                toggleCollapse(r.cat.id);
+              }}
+            >
+              <Icon name="chevronRight" size={12} />
+            </button>
+          {/if}
           <span class="name">{r.cat.label}</span>
           {#if draggingPost?.hoverId === r.cat.id}
             <span class="drop-badge">
@@ -706,7 +793,7 @@
               {r.cat.own}/{r.cat.total}
             </span>
           {:else}
-            <span class="n">{r.cat.total}</span>
+            <span class="n" class:zero={r.cat.total === 0}>{r.cat.total}</span>
           {/if}
           <button
             class="kill"
@@ -953,8 +1040,42 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .n.zero {
+    opacity: 0.42;
+  }
+
   .n.sub {
     font-size: 11px;
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--border);
+    margin: 4px 6px;
+  }
+
+  .chevron {
+    border: 0;
+    background: none;
+    padding: 2px;
+    margin-left: -4px;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+    cursor: pointer;
+    flex: none;
+    transition: transform 140ms ease, color 120ms ease;
+  }
+
+  .chevron.open {
+    transform: rotate(90deg);
+  }
+
+  .chevron:hover {
+    color: var(--text-primary);
+    background: var(--bg-active);
   }
 
   .twig {

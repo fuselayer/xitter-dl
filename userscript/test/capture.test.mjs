@@ -45,7 +45,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
  * `fetchImpl` is installed *before* the script evaluates, because the script
  * captures `window.fetch` at hook time — as it must, to run at document-start.
  */
-function makeWorld({ fetchImpl, xhrImpl, media, captureReply } = {}) {
+function makeWorld({ fetchImpl, xhrImpl, media, captureReply, pathname = '/i/bookmarks' } = {}) {
   const values = new Map();
   const requests = [];
 
@@ -69,7 +69,7 @@ function makeWorld({ fetchImpl, xhrImpl, media, captureReply } = {}) {
     // The hooks are scoped to the bookmarks timeline, so this world has to say
     // it is on it. See `watchRoute` in the script, and the route tests in
     // pill.test.mjs for the other half of that behaviour.
-    location: { pathname: '/i/bookmarks' },
+    location: { pathname },
     MutationObserver: class {
       observe() {}
       disconnect() {}
@@ -630,7 +630,7 @@ test('paired browser pings /v1/status on boot with X-Xdl-Version', async () => {
         } else if (opts.url.includes('/v1/status')) {
           opts.onload({
             status: 200,
-            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.7' }),
+            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.8' }),
           });
         } else {
           opts.onload({ status: 404, responseText: '{}' });
@@ -652,4 +652,134 @@ test('paired browser pings /v1/status on boot with X-Xdl-Version', async () => {
   assert.ok(statusReq, 'paired boot should ping /v1/status');
   assert.equal(statusReq.headers.Authorization, `Bearer ${'s'.repeat(64)}`);
   assert.ok(statusReq.headers['X-Xdl-Version'], 'should send script version on /v1/status');
+});
+
+test('bookmarks page queues article cover_media thumbnail and article detail captures only full articles', async () => {
+  const coverUrl = 'https://pbs.twimg.com/media/artcover.jpg';
+  const inlineUrl = 'https://pbs.twimg.com/media/artinline.jpg';
+  const replyPhotoUrl = 'https://pbs.twimg.com/media/replyphoto.jpg';
+  const avatarUrl = 'https://pbs.twimg.com/profile_images/1/a.jpg';
+  const fakeImg = { bytes: [0xff, 0xd8, 0xff, 0xe0], mime: 'image/jpeg' };
+
+  const bookmarkWithArticle = JSON.stringify({
+    data: {
+      bookmark_timeline_v2: {
+        timeline: {
+          instructions: [
+            {
+              type: 'TimelineAddEntries',
+              entries: [
+                {
+                  entryId: 'tweet-500',
+                  sortIndex: '900',
+                  content: {
+                    entryType: 'TimelineTimelineItem',
+                    itemContent: {
+                      tweet_results: {
+                        result: {
+                          __typename: 'Tweet',
+                          rest_id: '500',
+                          legacy: { id_str: '500', full_text: 'https://t.co/art' },
+                          article: {
+                            article_results: {
+                              result: {
+                                rest_id: '9500',
+                                title: 'Test Article',
+                                cover_media: { media_info: { original_img_url: coverUrl } },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  });
+
+  const wBookmarks = makeWorld({
+    fetchImpl: async () => fakeResponse(bookmarkWithArticle),
+    media: { [`${coverUrl}?name=small`]: fakeImg },
+  });
+  await wBookmarks.win.fetch(BOOKMARKS_URL('ART1'));
+  await wait(80);
+  const q1 = queued(wBookmarks.values);
+  assert.ok(q1.some((l) => l.kind === 'media' && l.url === coverUrl), 'article cover should queue');
+
+  // Ordinary TweetDetail on status route without an article body must queue nothing.
+  const normalDetail = JSON.stringify({
+    data: {
+      tweetResult: {
+        result: {
+          __typename: 'Tweet',
+          rest_id: '600',
+          legacy: { id_str: '600', full_text: 'normal status post' },
+        },
+      },
+    },
+  });
+  const detailUrl = 'https://x.com/i/api/graphql/DET1/TweetDetail?variables=%7B%7D';
+  const wNormal = makeWorld({
+    pathname: '/someone/status/600',
+    fetchImpl: async () => fakeResponse(normalDetail),
+  });
+  await wNormal.win.fetch(detailUrl);
+  await wait(80);
+  assert.equal(queued(wNormal.values).length, 0, 'ordinary TweetDetail must queue nothing');
+
+  // TweetDetail WITH article content_state queues existing_only page + only article media.
+  const fullArticleDetail = JSON.stringify({
+    data: {
+      tweetResult: {
+        result: {
+          __typename: 'Tweet',
+          rest_id: '500',
+          core: { user_results: { result: { avatar: { image_url: avatarUrl } } } },
+          legacy: {
+            id_str: '500',
+            full_text: 'https://t.co/art',
+            extended_entities: { media: [{ media_url_https: replyPhotoUrl }] },
+          },
+          article: {
+            article_results: {
+              result: {
+                rest_id: '9500',
+                title: 'Test Article',
+                cover_media: { media_info: { original_img_url: coverUrl } },
+                media_entities: [{ media_id: 'm1', media_info: { original_img_url: inlineUrl } }],
+                content_state: {
+                  blocks: [{ key: 'a', type: 'unstyled', text: 'Full body' }],
+                  entityMap: [],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  const wFull = makeWorld({
+    pathname: '/someone/status/500',
+    fetchImpl: async () => fakeResponse(fullArticleDetail),
+    media: {
+      [`${coverUrl}?name=small`]: fakeImg,
+      [`${inlineUrl}?name=small`]: fakeImg,
+      [`${replyPhotoUrl}?name=small`]: fakeImg,
+      [avatarUrl]: fakeImg,
+    },
+  });
+  await wFull.win.fetch(detailUrl);
+  await wait(120);
+  const qFull = queued(wFull.values);
+  assert.ok(qFull.some((l) => l.kind === 'page' && l.existing_only === true));
+  const fetchedUrls = qFull.filter((l) => l.kind === 'media').map((l) => l.url);
+  assert.ok(fetchedUrls.includes(coverUrl));
+  assert.ok(fetchedUrls.includes(inlineUrl));
+  assert.ok(!fetchedUrls.includes(replyPhotoUrl), 'should ignore non-article media');
+  assert.ok(!fetchedUrls.includes(avatarUrl), 'should ignore avatars in article enrichment');
 });

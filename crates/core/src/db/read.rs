@@ -103,6 +103,8 @@ pub fn get_post(conn: &Connection, id: &str) -> Result<Option<PostView>> {
 /// quoted photo that stayed blank while the parent's did not would read as a
 /// bug rather than a scope decision.
 pub fn attach_blobs(conn: &Connection, posts: &mut [PostView]) -> Result<()> {
+    hydrate_quoted_articles(conn, posts)?;
+
     let mut wanted: Vec<String> = Vec::new();
     for post in posts.iter() {
         for url in urls_of(&post.tweet) {
@@ -215,18 +217,74 @@ fn path_of(tree: &HashMap<String, (Option<String>, String)>, id: &str) -> String
     parts.join(" / ")
 }
 
-/// Every media URL a tweet can show: its own, its quoted post's, and the profile
-/// pictures of both authors.
+/// Replace preview-only quoted articles with the enriched full-article row
+/// stored for that quoted tweet, when one exists.
+fn hydrate_quoted_articles(conn: &Connection, posts: &mut [PostView]) -> Result<()> {
+    let mut ids: Vec<String> = posts
+        .iter()
+        .filter_map(|p| p.tweet.quoted.as_deref())
+        .filter(|q| q.article.as_ref().is_some_and(|a| !a.has_full_body))
+        .map(|q| q.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut enriched = HashMap::new();
+    for chunk in ids.chunks(400) {
+        let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, raw_tweet FROM posts WHERE id IN ({placeholders}) AND raw_tweet LIKE '%content_state%'");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let raw: Option<String> = row.get(1)?;
+            if let Some(t) = raw.as_deref().and_then(parse_stored_tweet) {
+                if let Some(art) = t.article {
+                    if art.has_full_body {
+                        enriched.insert(id, art);
+                    }
+                }
+            }
+        }
+    }
+    if enriched.is_empty() {
+        return Ok(());
+    }
+    for post in posts.iter_mut() {
+        if let Some(quoted) = post.tweet.quoted.as_deref_mut() {
+            if let Some(art) = enriched.get(&quoted.id) {
+                quoted.article = Some(art.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every media URL a tweet can show: its own, its article cover/inline assets,
+/// its quoted post's, and the profile pictures of both authors.
 fn urls_of(tweet: &Tweet) -> Vec<String> {
     let mut out: Vec<String> = tweet.media.iter().map(|m| m.url.clone()).collect();
     if let Some(url) = &tweet.author.avatar_url {
         out.push(url.clone());
     }
-    if let Some(quoted) = &tweet.quoted {
-        out.extend(quoted.media.iter().map(|m| m.url.clone()));
-        if let Some(url) = &quoted.author.avatar_url {
+    if let Some(article) = &tweet.article {
+        if let Some(url) = &article.cover_url {
             out.push(url.clone());
         }
+        for m in &article.media {
+            out.push(m.url.clone());
+        }
+        for b in &article.blocks {
+            if let Some(url) = &b.media_url {
+                out.push(url.clone());
+            }
+        }
+    }
+    if let Some(quoted) = &tweet.quoted {
+        out.extend(urls_of(quoted));
     }
     out
 }
@@ -237,6 +295,19 @@ fn fill_blobs(tweet: &mut Tweet, blobs: &HashMap<String, MediaBlob>) {
     }
     if let Some(url) = &tweet.author.avatar_url {
         tweet.author.avatar_blob = blobs.get(url).cloned();
+    }
+    if let Some(article) = tweet.article.as_mut() {
+        if let Some(url) = &article.cover_url {
+            article.cover_blob = blobs.get(url).cloned();
+        }
+        for m in article.media.iter_mut() {
+            m.blob = blobs.get(&m.url).cloned();
+        }
+        for b in article.blocks.iter_mut() {
+            if let Some(url) = &b.media_url {
+                b.media_blob = blobs.get(url).cloned();
+            }
+        }
     }
     if let Some(quoted) = tweet.quoted.as_mut() {
         fill_blobs(quoted, blobs);
@@ -585,5 +656,66 @@ mod tests {
         assert_eq!(by_newest[0].tweet.id, "2");
         let by_oldest = list_bookmarks_sorted(conn, None, SortOrder::OldestPosted, 10, 0).unwrap();
         assert_eq!(by_oldest[0].tweet.id, "1");
+    }
+
+    #[test]
+    fn hydrates_article_cover_inline_blobs_and_quoted_full_body() {
+        let l = crate::db::Library::open_in_memory().unwrap();
+        let conn = l.conn();
+
+        let quote_bookmark = r#"{"data":{"bookmark_timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{
+          "entryId":"tweet-901","sortIndex":"950",
+          "content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+            "__typename":"Tweet","rest_id":"901",
+            "core":{"user_results":{"result":{"rest_id":"1","core":{"name":"A","screen_name":"a"}}}},
+            "legacy":{"id_str":"901","full_text":"worth reading","entities":{"urls":[]}},
+            "quoted_status_result":{"result":{
+              "__typename":"Tweet","rest_id":"900",
+              "core":{"user_results":{"result":{"rest_id":"2","core":{"name":"B","screen_name":"b"}}}},
+              "legacy":{"id_str":"900","full_text":"https://t.co/art900","entities":{"urls":[]}},
+              "article":{"article_results":{"result":{
+                "rest_id":"9900",
+                "title":"Quoted Art",
+                "preview_text":"Teaser",
+                "cover_media":{"media_info":{"original_img_url":"https://pbs.twimg.com/media/cov900.jpg"}}
+              }}}
+            }}
+          }}}}
+        }]}]}}}}"#;
+
+        let full_detail = r#"{"data":{"tweetResult":{"result":{
+          "__typename":"Tweet","rest_id":"900",
+          "core":{"user_results":{"result":{"rest_id":"2","core":{"name":"B","screen_name":"b"}}}},
+          "legacy":{"id_str":"900","full_text":"https://t.co/art900","entities":{"urls":[]}},
+          "article":{"article_results":{"result":{
+            "rest_id":"9900",
+            "title":"Quoted Art",
+            "preview_text":"Teaser",
+            "plain_text":"Full essay body",
+            "cover_media":{"media_info":{"original_img_url":"https://pbs.twimg.com/media/cov900.jpg"}},
+            "media_entities":[{"media_id":"m1","media_info":{"original_img_url":"https://pbs.twimg.com/media/fig900.jpg"}}],
+            "content_state":{
+              "blocks":[
+                {"key":"b1","type":"unstyled","text":"Full essay body","inlineStyleRanges":[],"entityRanges":[]},
+                {"key":"b2","type":"atomic","text":" ","inlineStyleRanges":[],"entityRanges":[{"offset":0,"length":1,"key":0}]}
+              ],
+              "entityMap":[{"key":"0","value":{"type":"MEDIA","data":{"mediaItems":[{"mediaId":"m1"}]}}}]
+            }
+          }}}
+        }}}}"#;
+
+        store_payload(conn, quote_bookmark, Some("Bookmarks"), SOURCE_IMPORT, 1000).unwrap();
+        crate::db::write::store_enrichment_payload(conn, full_detail, Some("TweetDetail"), SOURCE_IMPORT, 2000).unwrap();
+
+        let h1 = "0".repeat(64);
+        let h2 = "1".repeat(64);
+        crate::db::write::attach_media_blob(conn, "https://pbs.twimg.com/media/cov900.jpg", &h1, "image/jpeg", 100, 3000).unwrap();
+        crate::db::write::attach_media_blob(conn, "https://pbs.twimg.com/media/fig900.jpg", &h2, "image/jpeg", 200, 3000).unwrap();
+
+        let view = get_post(conn, "901").unwrap().unwrap();
+        let q_art = view.tweet.quoted.unwrap().article.unwrap();
+        assert!(q_art.has_full_body, "quoted article should hydrate from enriched post 900");
+        assert_eq!(q_art.cover_blob.unwrap().hash, h1);
+        assert_eq!(q_art.blocks[1].media_blob.as_ref().unwrap().hash, h2);
     }
 }

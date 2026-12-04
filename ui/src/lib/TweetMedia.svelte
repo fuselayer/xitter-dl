@@ -18,14 +18,16 @@
    * what stops X's timeline from jumping as images load, and it is the part of
    * the layout most likely to be got wrong later.
    */
-  import type { Media } from './types';
+  import type { LightboxItem, Media } from './types';
   import Thumb from './Thumb.svelte';
 
   interface Props {
     media: Media[];
+    tweetUrl?: string | null;
+    onOpenMedia?: (items: LightboxItem[], index: number) => void;
   }
 
-  let { media }: Props = $props();
+  let { media, tweetUrl = null, onOpenMedia }: Props = $props();
 
   /** X caps a single image at 510px tall. */
   const MAX_SINGLE_HEIGHT = 510;
@@ -63,12 +65,49 @@
     const secs = total % 60;
     return `${mins}:${String(secs).padStart(2, '0')}`;
   }
+
+  function openAt(clickedIdx: number, event: MouseEvent | KeyboardEvent) {
+    if (!onOpenMedia) return;
+    const clicked = media[clickedIdx];
+    if (!clicked?.blob) return;
+    event.stopPropagation();
+
+    const items: LightboxItem[] = [];
+    let targetIdx = 0;
+    for (let i = 0; i < media.length; i++) {
+      const m = media[i];
+      if (!m.blob) continue;
+      if (i === clickedIdx) targetIdx = items.length;
+      items.push({
+        blob: m.blob,
+        alt: m.altText ?? `${label(m)} (no alt text)`,
+        caption: m.altText,
+        width: m.width,
+        height: m.height,
+        externalUrl: m.kind !== 'photo' ? tweetUrl : null,
+        kindLabel: label(m),
+      });
+    }
+    if (items.length > 0) onOpenMedia(items, targetIdx);
+  }
 </script>
 
 <div class="media" class:one={media.length === 1} class:two={media.length === 2} class:three={media.length === 3} class:four={media.length >= 4}>
   {#each media as m, i (i)}
     <figure class="cell" style={media.length === 1 ? singleStyle(m) : ''}>
-      {#if m.blob}
+      {#if m.blob && onOpenMedia}
+        <button
+          type="button"
+          class="cell-btn"
+          onclick={(e) => openAt(i, e)}
+          aria-label={m.altText ? `View ${label(m)}: ${m.altText}` : `View ${label(m)}`}
+        >
+          <Thumb blob={m.blob} alt={m.altText ?? `${label(m)} (no alt text)`} />
+          {#if duration(m)}
+            <span class="dur-badge">{duration(m)}</span>
+          {/if}
+        </button>
+      {:else if m.blob}
         <!--
           A stored thumbnail. It is the smallest variant X serves — 150×150 for
           a photo, the poster for a video — so it is soft when the frame is
@@ -132,6 +171,18 @@
     aspect-ratio: 1 / 1;
     background: var(--bg-elevated);
     overflow: hidden;
+  }
+
+  .cell-btn {
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: none;
+    display: block;
+    width: 100%;
+    height: 100%;
+    position: relative;
+    cursor: zoom-in;
   }
 
   .media.one .cell {

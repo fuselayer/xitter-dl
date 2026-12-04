@@ -57,6 +57,22 @@ export const ICONS = {
   /** Six-dot grip handle for dragging posts onto folders. */
   grip:
     'M9 6.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zm0 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zm0 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zm6-11a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zm0 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zm0 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0z',
+
+  /** Newspaper / document outline for X Articles. */
+  article:
+    'M4 3.5A1.5 1.5 0 0 1 5.5 2h10A1.5 1.5 0 0 1 17 3.5V19a3 3 0 0 1-3 3H6a2 2 0 0 1-2-2V3.5zm2 .5v16h8a1 1 0 0 0 1-1V4H6zm12 4h2a1.5 1.5 0 0 1 1.5 1.5V19a3 3 0 0 1-3 3h-1.1c.38-.59.6-1.27.6-2V8zm-10 0h5v2H8V8zm0 4h5v2H8v-2zm0 4h3v2H8v-2z',
+
+  /** Small chevron for collapsible folder trees. */
+  chevronRight:
+    'M9.29 6.29a1 1 0 0 1 1.42 0l5 5a1 1 0 0 1 0 1.42l-5 5a1 1 0 1 1-1.42-1.42L13.59 12 9.29 7.71a1 1 0 0 1 0-1.42z',
+
+  /** Magnifier plus for lightbox zoom-in. */
+  zoomIn:
+    'M10.5 3.5a7 7 0 1 0 4.24 12.56l4.85 4.85 1.41-1.41-4.85-4.85A7 7 0 0 0 10.5 3.5zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10zm-1 2v2h-2v2h2v2h2v-2h2v-2h-2v-2h-2z',
+
+  /** Magnifier minus for lightbox zoom-out. */
+  zoomOut:
+    'M10.5 3.5a7 7 0 1 0 4.24 12.56l4.85 4.85 1.41-1.41-4.85-4.85A7 7 0 0 0 10.5 3.5zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10zm-3 4v2h6v-2h-6z',
 } as const;
 
 export type IconName = keyof typeof ICONS;

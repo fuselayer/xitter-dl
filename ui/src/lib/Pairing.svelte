@@ -373,6 +373,10 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 12px 14px;
   }
   p {
     margin: 0;

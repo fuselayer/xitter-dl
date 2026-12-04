@@ -24,6 +24,8 @@
     entities: Entities;
     /** Media present, used to drop the trailing media `t.co` X used to append. */
     hasMedia?: boolean;
+    /** Article attached, used to drop X's self-link (`x.com/i/article/...`). */
+    hasArticle?: boolean;
     /** Timeline rows render at 15px, the detail view at 17px. */
     size?: 'timeline' | 'detail';
     /**
@@ -49,6 +51,7 @@
     text,
     entities,
     hasMedia = false,
+    hasArticle = false,
     size = 'timeline',
     clamp = 0,
     expandable = true,
@@ -173,11 +176,16 @@
     );
   }
 
+  function isArticleSelfLink(url: UrlEntity): boolean {
+    return /^https?:\/\/(twitter|x)\.com\/(?:i\/article|[^/]+\/article)\//.test(url.expanded);
+  }
+
   const segments = $derived.by((): Segment[] => {
     const found: { start: number; end: number; seg: Segment }[] = [];
 
     for (const u of entities.urls) {
       if (hasMedia && isMediaSelfLink(u)) continue;
+      if (hasArticle && isArticleSelfLink(u)) continue;
       const span = resolve(text, u.start, u.end, u.url, { allowUrl: true });
       if (!span) continue;
       found.push({
@@ -258,7 +266,7 @@
     // drops above — but not always: some payloads leave it as bare text with no
     // entity at all. An unlinked `t.co` at the very end of a post that has media
     // can only be that link, so it goes too.
-    if (hasMedia) {
+    if (hasMedia || hasArticle) {
       const last = out[out.length - 1];
       if (last !== undefined && last.kind === 'text') {
         const trimmed = last.text.replace(/\s*https?:\/\/t\.co\/[A-Za-z0-9]+\s*$/, '');
@@ -272,6 +280,10 @@
     return out;
   });
 
+  const isBlank = $derived(
+    segments.length === 0 || segments.every((s) => s.kind === 'text' && !s.text.trim()),
+  );
+
   // Exposed so App can route clicks to the OS browser instead of navigating
   // the webview — see the note on `openExternal` in api.ts.
   function handleClick(event: MouseEvent, href: string) {
@@ -283,6 +295,7 @@
   }
 </script>
 
+{#if !(hasArticle && isBlank)}
 <p
   bind:this={body}
   class="tweet-text {size}"
@@ -301,6 +314,7 @@
       >{/if}
   {/each}
 </p>
+{/if}
 
 {#if showMore}
   <!-- X's own affordance: a plain accent link under the cut-off text. -->

@@ -1,6 +1,14 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import { UNFILED_FILTER, type LibraryStats, type PostView, type SearchHit, type SortOrder } from './lib/types';
+  import {
+    UNFILED_FILTER,
+    type LibraryStats,
+    type LightboxItem,
+    type PostView,
+    type SearchHit,
+    type SortOrder,
+    type Tweet as TweetModel,
+  } from './lib/types';
   import Tweet from './lib/Tweet.svelte';
   import Icon from './lib/Icon.svelte';
   import Snippet from './lib/Snippet.svelte';
@@ -9,6 +17,8 @@
   import Settings from './lib/Settings.svelte';
   import CategoryTabs from './lib/CategoryTabs.svelte';
   import TagModal from './lib/TagModal.svelte';
+  import ArticleModal from './lib/ArticleModal.svelte';
+  import Lightbox from './lib/Lightbox.svelte';
   import * as api from './lib/api';
   import {
     activePostDrag,
@@ -84,6 +94,10 @@
    * inert here, and a click on a link or a button must keep doing its own job.
    */
   let tagging = $state<PostView | null>(null);
+  let readingArticle = $state<{ post: PostView; target: TweetModel; isQuoted: boolean } | null>(
+    null,
+  );
+  let lightbox = $state<{ items: LightboxItem[]; index: number } | null>(null);
 
   // The window-spanning scroller, so the "Bookmarks" rail item can double as
   // scroll-to-top the way X's own nav items do.
@@ -180,6 +194,13 @@
         posts = nextPosts;
         complete = nextPosts.length < want;
         libraryStats = nextStats;
+        if (readingArticle) {
+          const updated = nextPosts.find((p) => p.id === readingArticle!.post.id);
+          if (updated) {
+            const target = readingArticle.isQuoted && updated.quoted ? updated.quoted : updated;
+            readingArticle = { post: updated, target, isQuoted: readingArticle.isQuoted };
+          }
+        }
       } else {
         error =
           'Not running inside the app shell. Start it with `pnpm tauri dev` — ' +
@@ -224,6 +245,10 @@
       }
     }
     if (tagging?.id === view.id) tagging = view;
+    if (readingArticle?.post.id === view.id) {
+      const target = readingArticle.isQuoted && view.quoted ? view.quoted : view;
+      readingArticle = { post: view, target, isQuoted: readingArticle.isQuoted };
+    }
     categoriesRevision += 1;
     inferenceRevision += 1;
     if (api.isTauri()) {
@@ -395,6 +420,13 @@
         // would reload is the same list, and reloading it on every batch was
         // the stutter this whole path exists to remove.
         posts = posts.map((p) => byId.get(p.id) ?? p);
+        if (readingArticle) {
+          const updated = byId.get(readingArticle.post.id);
+          if (updated) {
+            const target = readingArticle.isQuoted && updated.quoted ? updated.quoted : updated;
+            readingArticle = { post: updated, target, isQuoted: readingArticle.isQuoted };
+          }
+        }
       } catch (e) {
         error = String(e);
       }
@@ -511,7 +543,7 @@
       cancelPostDrag();
       return;
     }
-    if (showSettings || tagging) return;
+    if (showSettings || tagging || readingArticle || lightbox) return;
     if (event.key === 'Escape') {
       if (showImport) showImport = false;
       else if (query) query = '';
@@ -581,9 +613,16 @@
                 class:active={themeChoice === t.value}
                 role="radio"
                 aria-checked={themeChoice === t.value}
+                title={t.label}
                 onclick={() => (themeChoice = t.value)}
               >
-                {t.value === 'system' ? 'Auto' : t.label}
+                {t.value === 'system'
+                  ? 'Auto'
+                  : t.value === 'light'
+                    ? 'Light'
+                    : t.value === 'lights-out'
+                      ? 'Black'
+                      : t.label}
               </button>
             {/each}
           </div>
@@ -710,6 +749,9 @@
               variant="timeline"
               dragging={dragActive?.post.id === post.id}
               onOpenLink={openLink}
+              onOpenArticle={(p, target, isQuoted) =>
+                (readingArticle = { post: p, target, isQuoted })}
+              onOpenMedia={(items, index) => (lightbox = { items, index })}
               onTag={(p) => (tagging = p)}
               onRemoveTag={(p, cid) => void removeTag(p, cid)}
               onDragHandleDown={(e, p) => beginPostDrag(e, p)}
@@ -839,6 +881,26 @@
       post={tagging}
       onClose={() => (tagging = null)}
       onFiled={onFiled}
+    />
+  {/if}
+
+  {#if readingArticle && readingArticle.target.article}
+    <ArticleModal
+      tweet={readingArticle.target}
+      article={readingArticle.target.article}
+      lightboxOpen={!!lightbox}
+      onClose={() => (readingArticle = null)}
+      onOpenLink={openLink}
+      onOpenMedia={(items, index) => (lightbox = { items, index })}
+    />
+  {/if}
+
+  {#if lightbox}
+    <Lightbox
+      items={lightbox.items}
+      index={lightbox.index}
+      onClose={() => (lightbox = null)}
+      onOpenLink={openLink}
     />
   {/if}
 
@@ -1016,29 +1078,36 @@
   }
 
   .theme-picker {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
   }
 
   .theme-opt {
     font-size: 12px;
     font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 9999px;
-    border: 1px solid var(--border);
+    padding: 5px 4px;
+    border-radius: 7px;
+    border: 0;
     color: var(--text-secondary);
     background: transparent;
+    text-align: center;
+    white-space: nowrap;
   }
 
   .theme-opt:hover {
     background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .theme-opt.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
+    background: var(--bg-active);
+    color: var(--text-primary);
+    font-weight: 700;
   }
 
   /* ── buttons ────────────────────────────────────────────────────────── */

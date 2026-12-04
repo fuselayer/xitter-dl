@@ -378,15 +378,9 @@ test('a stored debug flag turns the gated logger on', () => {
   );
 });
 
-test('no hooks are installed anywhere except the bookmarks route', () => {
-  // The reported failure: x.com would not load on a status page while the
-  // bookmarks timeline was fine. The hooks can only be useful on the timeline,
-  // so on every other route the correct number of page objects to patch is
-  // zero.
-  // Synthetic paths only. A real status URL was used here while diagnosing a
-  // report, which put somebody else's handle and a real tweet id into a file
-  // destined for a public repository.
-  for (const path of ['/', '/home', '/someone/status/1234567890123456789']) {
+test('no hooks are installed outside bookmarks and article/status routes', () => {
+  // Synthetic paths only. Home, explore, profiles etc. must remain completely untouched.
+  for (const path of ['/', '/home', '/explore', '/someone']) {
     const { win, originals } = boot({ path });
     assert.equal(win.fetch, originals.fetch, `fetch must be untouched on ${path}`);
     assert.equal(
@@ -399,6 +393,14 @@ test('no hooks are installed anywhere except the bookmarks route', () => {
       originals.xhrSend,
       `XHR.send must be untouched on ${path}`
     );
+  }
+});
+
+test('article and status detail routes hook cleanly without storage writes on boot', () => {
+  for (const path of ['/i/article/123', '/someone/article/123', '/someone/status/1234567890123456789']) {
+    const { win, originals, values } = boot({ path });
+    assert.notEqual(win.fetch, originals.fetch, `fetch should hook on ${path}`);
+    assert.equal(values.size, 0, `booting on ${path} must not write storage`);
   }
 });
 
@@ -450,7 +452,7 @@ test('off-route, the script appends the pill and nothing else, and patches nothi
   // and it is gone; one shadow-DOM node is not.
   //
   // Synthetic paths only, as above.
-  for (const path of ['/', '/home', '/someone/status/1234567890123456789']) {
+  for (const path of ['/', '/home', '/explore', '/someone']) {
     const { dom, values, warnings, errors, win, originals } = boot({ path });
 
     assert.equal(dom.body.childNodes.length, 1, `only the pill may be appended on ${path}`);

@@ -131,6 +131,75 @@ export interface Metrics {
   views: number | null;
 }
 
+export type ArticleBlockKind =
+  | 'paragraph'
+  | 'heading1'
+  | 'heading2'
+  | 'heading3'
+  | 'blockquote'
+  | 'bulletItem'
+  | 'orderedItem'
+  | 'code'
+  | 'divider'
+  | 'image'
+  | 'embed';
+
+export interface ArticleSpan {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+  code: boolean;
+  strikethrough: boolean;
+  href: string | null;
+}
+
+export interface ArticleBlock {
+  kind: ArticleBlockKind;
+  text: string;
+  spans: ArticleSpan[];
+  mediaUrl: string | null;
+  mediaWidth: number | null;
+  mediaHeight: number | null;
+  mediaBlob: MediaBlob | null;
+  caption: string | null;
+  embedUrl: string | null;
+  language: string | null;
+}
+
+export interface ArticleMedia {
+  id: string | null;
+  url: string;
+  altText: string | null;
+  width: number | null;
+  height: number | null;
+  blob: MediaBlob | null;
+}
+
+export interface Article {
+  id: string;
+  title: string;
+  previewText: string | null;
+  plainText: string | null;
+  blocks: ArticleBlock[];
+  coverUrl: string | null;
+  coverWidth: number | null;
+  coverHeight: number | null;
+  coverBlob: MediaBlob | null;
+  media: ArticleMedia[];
+  url: string | null;
+  hasFullBody: boolean;
+}
+
+export interface LightboxItem {
+  blob: MediaBlob;
+  alt: string;
+  caption?: string | null;
+  width?: number | null;
+  height?: number | null;
+  externalUrl?: string | null;
+  kindLabel?: string | null;
+}
+
 export interface Tweet {
   id: string;
   author: Author;
@@ -149,6 +218,7 @@ export interface Tweet {
   metrics: Metrics;
   media: Media[];
   card: Card | null;
+  article: Article | null;
   quoted: Tweet | null;
   parserVersion: number;
 }

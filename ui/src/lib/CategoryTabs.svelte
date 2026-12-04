@@ -33,7 +33,41 @@
 
   let cats = $state<Category[]>([]);
   let strip = $state<HTMLElement | null>(null);
+  let canLeft = $state(false);
+  let canRight = $state(false);
   const tabs: Record<string, HTMLButtonElement> = {};
+
+  function updateFade() {
+    if (!strip) {
+      canLeft = false;
+      canRight = false;
+      return;
+    }
+    canLeft = strip.scrollLeft > 4;
+    canRight = strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 4;
+  }
+
+  $effect(() => {
+    const el = strip;
+    if (!el) return;
+    void cats;
+    void active;
+    void unfiled;
+    updateFade();
+    const ro = new ResizeObserver(updateFade);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  function onWheel(event: WheelEvent) {
+    if (!strip) return;
+    if (strip.scrollWidth <= strip.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
+      event.preventDefault();
+      strip.scrollLeft += event.deltaY;
+      updateFade();
+    }
+  }
 
   $effect(() => {
     void revision;
@@ -71,6 +105,7 @@
     const me = el.getBoundingClientRect();
     if (me.left < box.left) strip.scrollLeft += me.left - box.left - 16;
     else if (me.right > box.right) strip.scrollLeft += me.right - box.right + 16;
+    updateFade();
   });
 
   function choose(id: string | null, label: string | null) {
@@ -78,73 +113,110 @@
   }
 </script>
 
-<nav class="tabs" bind:this={strip} aria-label="Folders">
-  <button
-    class="tab"
-    class:on={active === null}
-    aria-current={active === null ? 'page' : undefined}
-    onclick={() => choose(null, null)}
+<div class="tabs-wrap">
+  <nav
+    class="tabs"
+    class:fade-left={canLeft && !canRight}
+    class:fade-right={!canLeft && canRight}
+    class:fade-both={canLeft && canRight}
+    bind:this={strip}
+    onscroll={updateFade}
+    onwheel={onWheel}
+    aria-label="Folders"
   >
-    All bookmarks
-  </button>
-
-  {#if unfiled > 0 || active === UNFILED_FILTER}
     <button
       class="tab"
-      class:on={active === UNFILED_FILTER}
-      aria-current={active === UNFILED_FILTER ? 'page' : undefined}
-      bind:this={tabs[UNFILED_FILTER]}
-      onclick={() => choose(UNFILED_FILTER, 'Unfiled')}
+      class:on={active === null}
+      aria-current={active === null ? 'page' : undefined}
+      onclick={() => choose(null, null)}
     >
-      Unfiled
+      All bookmarks
     </button>
-  {/if}
 
-  {#each roots as cat (cat.id)}
-    <button
-      class="tab"
-      class:on={active === cat.id}
-      class:drop-hover={draggingPost?.hoverId === cat.id}
-      class:drop-flash={flashCat === cat.id}
-      data-drop-category={cat.id}
-      data-drop-category-label={cat.label}
-      aria-current={active === cat.id ? 'page' : undefined}
-      bind:this={tabs[cat.id]}
-      onclick={() => choose(cat.id, cat.label)}
-    >
-      {cat.label}
-    </button>
-  {/each}
+    {#if unfiled > 0 || active === UNFILED_FILTER}
+      <button
+        class="tab"
+        class:on={active === UNFILED_FILTER}
+        aria-current={active === UNFILED_FILTER ? 'page' : undefined}
+        bind:this={tabs[UNFILED_FILTER]}
+        onclick={() => choose(UNFILED_FILTER, 'Unfiled')}
+      >
+        Unfiled
+      </button>
+    {/if}
 
-  {#if nested}
-    <button
-      class="tab"
-      class:on={true}
-      class:drop-hover={draggingPost?.hoverId === nested.id}
-      class:drop-flash={flashCat === nested.id}
-      data-drop-category={nested.id}
-      data-drop-category-label={nested.label}
-      aria-current="page"
-      bind:this={tabs[nested.id]}
-      onclick={() => choose(nested.id, nested.label)}
-    >
-      {nested.label}
-    </button>
-  {/if}
+    {#each roots as cat (cat.id)}
+      <button
+        class="tab"
+        class:on={active === cat.id}
+        class:drop-hover={draggingPost?.hoverId === cat.id}
+        class:drop-flash={flashCat === cat.id}
+        data-drop-category={cat.id}
+        data-drop-category-label={cat.label}
+        aria-current={active === cat.id ? 'page' : undefined}
+        bind:this={tabs[cat.id]}
+        onclick={() => choose(cat.id, cat.label)}
+      >
+        {cat.label}
+      </button>
+    {/each}
+
+    {#if nested}
+      <button
+        class="tab"
+        class:on={true}
+        class:drop-hover={draggingPost?.hoverId === nested.id}
+        class:drop-flash={flashCat === nested.id}
+        data-drop-category={nested.id}
+        data-drop-category-label={nested.label}
+        aria-current="page"
+        bind:this={tabs[nested.id]}
+        onclick={() => choose(nested.id, nested.label)}
+      >
+        {nested.label}
+      </button>
+    {/if}
+  </nav>
 
   <button class="add" onclick={onadd} title="New folder" aria-label="New folder">+</button>
-</nav>
+</div>
 
 <style>
-  .tabs {
+  .tabs-wrap {
     display: flex;
     align-items: stretch;
-    gap: 28px;
+    border-bottom: 1px solid var(--border);
+    padding-right: 10px;
+  }
+
+  .tabs {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 26px;
     padding: 0 16px;
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
-    border-bottom: 1px solid var(--border);
+  }
+
+  .tabs.fade-right {
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+  }
+
+  .tabs.fade-left {
+    mask-image: linear-gradient(to right, transparent 0%, #000 28px, #000 100%);
+  }
+
+  .tabs.fade-both {
+    mask-image: linear-gradient(
+      to right,
+      transparent 0%,
+      #000 28px,
+      #000 calc(100% - 28px),
+      transparent 100%
+    );
   }
 
   .tabs::-webkit-scrollbar {
@@ -203,8 +275,7 @@
     font: inherit;
     font-size: 19px;
     line-height: 1;
-    padding: 0 2px;
-    margin-left: -14px;
+    padding: 0 6px;
     cursor: pointer;
     flex: none;
     align-self: center;

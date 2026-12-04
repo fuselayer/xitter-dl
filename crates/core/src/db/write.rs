@@ -166,6 +166,92 @@ pub fn store_payload_value(
     Ok(stats)
 }
 
+/// As [`store_payload`], ignoring any tweets that are not already stored in
+/// `posts`.
+///
+/// Used for enrichment captures (`TweetDetail`, `TweetResultByRestId`,
+/// article views): browsing ordinary posts on X must never insert unbookmarked
+/// posts or empty envelopes into the archive, while opening a bookmarked (or
+/// quoted) X Article upgrades its stored row in place.
+pub fn store_enrichment_payload(
+    conn: &Connection,
+    raw_text: &str,
+    op: Option<&str>,
+    source: &str,
+    observed_at: i64,
+) -> Result<IngestStats> {
+    let value: Value = serde_json::from_str(raw_text)?;
+    let extracted = x::extract(&value);
+    if extracted.tweets.is_empty() {
+        return Ok(IngestStats::default());
+    }
+
+    let mut matching = Vec::new();
+    for tweet in &extracted.tweets {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM posts WHERE id = ?1",
+                params![tweet.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            matching.push(tweet);
+        }
+    }
+
+    if matching.is_empty() {
+        return Ok(IngestStats::default());
+    }
+
+    let pid = payload_id(raw_text);
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO capture_payloads
+           (id, op, captured_at, cursor_after, bytes, tweet_count, raw)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            pid,
+            op,
+            observed_at,
+            extracted.bottom_cursor,
+            raw_text.len() as i64,
+            matching.len() as i64,
+            raw_text
+        ],
+    )?;
+
+    let mut stats = IngestStats {
+        seen: matching.len(),
+        payloads: inserted,
+        ..Default::default()
+    };
+
+    for tweet in matching {
+        let is_new = upsert_tweet(
+            conn,
+            tweet,
+            extracted.raw_of(&tweet.id),
+            source,
+            observed_at,
+            0,
+        )?;
+        if is_new {
+            stats.new += 1;
+        } else {
+            stats.updated += 1;
+        }
+        stats.touched.push(tweet.id.clone());
+        stats.touched.extend(post_ids_quoting(conn, &tweet.id)?);
+
+        conn.execute(
+            "INSERT OR IGNORE INTO post_payloads (post_id, payload_id) VALUES (?1, ?2)",
+            params![tweet.id, pid],
+        )?;
+    }
+
+    Ok(stats)
+}
+
 /// True for operations whose results *are* the user's bookmarks.
 ///
 /// `TweetDetail`, `HomeTimeline` and the rest are enrichment sources only.
@@ -294,6 +380,9 @@ pub fn upsert_tweet(
             parser_version  = excluded.parser_version,
             raw_tweet       = CASE
                                 WHEN posts.is_long_form = 1 AND excluded.is_long_form = 0
+                                  THEN posts.raw_tweet
+                                WHEN (posts.raw_tweet LIKE '%\"content_state\":%' OR posts.raw_tweet LIKE '%\"plain_text\":%')
+                                     AND NOT (excluded.raw_tweet LIKE '%\"content_state\":%' OR excluded.raw_tweet LIKE '%\"plain_text\":%')
                                   THEN posts.raw_tweet
                                 WHEN ?26 = 0 AND (posts.raw_tweet LIKE '%\"legacy\":%' OR posts.raw_tweet LIKE '%\"__typename\":%')
                                   THEN posts.raw_tweet
@@ -528,6 +617,60 @@ pub fn post_ids_for_avatar(conn: &Connection, url: &str) -> Result<Vec<String>> 
     Ok(out)
 }
 
+/// Post ids that quote `ref_post_id`.
+///
+/// When an enrichment capture or article thumbnail arrives for a quoted tweet,
+/// the parent bookmark row in the feed must also refresh.
+pub fn post_ids_quoting(conn: &Connection, ref_post_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT post_id FROM refs WHERE kind = 'quoted' AND ref_post_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![ref_post_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(row.get(0)?);
+    }
+    Ok(out)
+}
+
+/// Backfill `search_docs` entries for existing stored posts carrying X Articles
+/// whose title or body was not yet indexed when the row was originally written.
+pub fn backfill_article_search_docs(conn: &Connection) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT p.raw_tweet, COALESCE(s.note_text, ''), COALESCE(s.link_titles, '')
+           FROM posts p
+           LEFT JOIN search_docs s ON s.post_id = p.id
+          WHERE p.raw_tweet LIKE '%article_results%'",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut to_refresh = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let note_text: String = row.get(1)?;
+        let link_titles: String = row.get(2)?;
+        let Some(tweet) = crate::db::read::parse_stored_tweet(&raw) else {
+            continue;
+        };
+        let Some(article) = tweet.article.as_ref() else {
+            continue;
+        };
+        let body = article.body_text();
+        let needs_title = !article.title.is_empty() && !link_titles.contains(&article.title);
+        let needs_body = !body.is_empty() && (note_text.is_empty() || body.len() > note_text.len());
+        if needs_title || needs_body {
+            to_refresh.push(tweet);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    let count = to_refresh.len();
+    for tweet in &to_refresh {
+        refresh_search_doc(conn, tweet)?;
+    }
+    Ok(count)
+}
+
 /// Rewrite a post's link rows from its URL entities and card.
 fn replace_links(conn: &Connection, tweet: &Tweet) -> Result<()> {
     conn.execute("DELETE FROM links WHERE post_id = ?1", params![tweet.id])?;
@@ -597,14 +740,24 @@ fn domain_from_url(url: &str) -> Option<String> {
 /// contentless (PRD §7.6).
 fn refresh_search_doc(conn: &Connection, tweet: &Tweet) -> Result<()> {
     // Split the two text fields so a long post is not indexed twice: `text`
-    // holds the short form, `note_text` the long body.
+    // holds the short form, `note_text` the long body and/or X Article text.
+    let article_body = tweet
+        .article
+        .as_ref()
+        .map(|a| a.body_text())
+        .unwrap_or_default();
     let (short_text, note_text) = if tweet.is_long_form {
+        let combined = if article_body.is_empty() {
+            tweet.text.clone()
+        } else {
+            format!("{}\n{}", tweet.text, article_body)
+        };
         (
             tweet.truncated_text.clone().unwrap_or_default(),
-            tweet.text.clone(),
+            combined,
         )
     } else {
-        (tweet.text.clone(), String::new())
+        (tweet.text.clone(), article_body)
     };
 
     let alt_text = tweet
@@ -614,9 +767,14 @@ fn refresh_search_doc(conn: &Connection, tweet: &Tweet) -> Result<()> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    // Titles come from the card; the display URLs are worth indexing too so
-    // "github.com" is findable even when the card has no title.
+    // Titles come from the card and any attached X Article; display URLs are
+    // worth indexing too so domains remain findable.
     let mut titles: Vec<String> = Vec::new();
+    if let Some(article) = &tweet.article {
+        if !article.title.is_empty() {
+            titles.push(article.title.clone());
+        }
+    }
     if let Some(card) = &tweet.card {
         if let Some(t) = &card.title {
             titles.push(t.clone());
@@ -636,7 +794,9 @@ fn refresh_search_doc(conn: &Connection, tweet: &Tweet) -> Result<()> {
                               WHEN excluded.note_text <> '' OR search_docs.note_text = ''
                               THEN excluded.text ELSE search_docs.text END,
             note_text     = CASE
-                              WHEN excluded.note_text <> '' THEN excluded.note_text
+                              WHEN excluded.note_text <> ''
+                               AND (search_docs.note_text = '' OR length(excluded.note_text) >= length(search_docs.note_text))
+                              THEN excluded.note_text
                               ELSE search_docs.note_text END,
             author_handle = excluded.author_handle,
             author_name   = excluded.author_name,
@@ -1038,5 +1198,100 @@ mod tests {
             .query_row("SELECT bookmarked_at FROM bookmarks WHERE post_id='123'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(bookmarked_at, None);
+    }
+
+    #[test]
+    fn full_article_enrichment_upgrades_preview_and_survives_bookmark_resync() {
+        let l = lib();
+        let preview = r#"{"data":{"bookmark_timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{
+          "entryId":"tweet-700","sortIndex":"900",
+          "content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+            "__typename":"Tweet","rest_id":"700",
+            "core":{"user_results":{"result":{"rest_id":"42","core":{"name":"Ada","screen_name":"ada"}}}},
+            "legacy":{"id_str":"700","full_text":"https://t.co/art700","entities":{"urls":[]}},
+            "article":{"article_results":{"result":{
+              "rest_id":"7700",
+              "title":"Offline Essays",
+              "preview_text":"Short timeline teaser"
+            }}}
+          }}}}
+        }]}]}}}}"#;
+
+        let detail = r#"{"data":{"tweetResult":{"result":{
+          "__typename":"Tweet","rest_id":"700",
+          "core":{"user_results":{"result":{"rest_id":"42","core":{"name":"Ada","screen_name":"ada"}}}},
+          "legacy":{"id_str":"700","full_text":"https://t.co/art700","entities":{"urls":[]}},
+          "article":{"article_results":{"result":{
+            "rest_id":"7700",
+            "title":"Offline Essays",
+            "preview_text":"Short timeline teaser",
+            "plain_text":"Complete essay body containing unique searchable xylophone keyword",
+            "content_state":{"blocks":[{"key":"a","type":"unstyled","text":"Complete essay body containing unique searchable xylophone keyword","inlineStyleRanges":[],"entityRanges":[]}],"entityMap":[]}
+          }}}
+        }}}}"#;
+
+        let noise = r#"{"data":{"tweetResult":{"result":{
+          "__typename":"Tweet","rest_id":"99999",
+          "core":{"user_results":{"result":{"rest_id":"43","core":{"name":"Other","screen_name":"other"}}}},
+          "legacy":{"id_str":"99999","full_text":"Random unbookmarked tweet","entities":{"urls":[]}}
+        }}}}"#;
+
+        store_payload(l.conn(), preview, Some("Bookmarks"), SOURCE_CAPTURE, 1000).unwrap();
+        let ignored = store_enrichment_payload(l.conn(), noise, Some("TweetDetail"), SOURCE_CAPTURE, 1500).unwrap();
+        assert_eq!(ignored.seen, 0);
+
+        let enriched = store_enrichment_payload(l.conn(), detail, Some("TweetDetail"), SOURCE_CAPTURE, 2000).unwrap();
+        assert_eq!(enriched.updated, 1);
+
+        // Re-capturing preview from Bookmarks must not downgrade full article body.
+        store_payload(l.conn(), preview, Some("Bookmarks"), SOURCE_CAPTURE, 3000).unwrap();
+
+        let post = crate::db::read::get_post(l.conn(), "700").unwrap().unwrap();
+        let art = post.tweet.article.unwrap();
+        assert!(art.has_full_body);
+
+        let fts_hits: i64 = l
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM posts_fts_uni WHERE posts_fts_uni MATCH 'xylophone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1);
+    }
+
+    #[test]
+    fn article_search_backfill_is_idempotent() {
+        let l = lib();
+        let preview = r#"{"data":{"tweetResult":{"result":{
+          "__typename":"Tweet","rest_id":"800",
+          "core":{"user_results":{"result":{"rest_id":"42","core":{"name":"Ada","screen_name":"ada"}}}},
+          "legacy":{"id_str":"800","full_text":"https://t.co/art800","entities":{"urls":[]}},
+          "article":{"article_results":{"result":{
+            "rest_id":"8800",
+            "title":"UniqueArticleHeadline",
+            "preview_text":"Summary preview text"
+          }}}
+        }}}}"#;
+        store_payload(l.conn(), preview, Some("Bookmarks"), SOURCE_CAPTURE, 1000).unwrap();
+        // Simulate a legacy row whose search_docs lacked article title/preview.
+        l.conn()
+            .execute(
+                "UPDATE search_docs SET note_text = '', link_titles = '' WHERE post_id = '800'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(backfill_article_search_docs(l.conn()).unwrap(), 1);
+        assert_eq!(backfill_article_search_docs(l.conn()).unwrap(), 0);
+        let hits: i64 = l
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM posts_fts_uni WHERE posts_fts_uni MATCH 'UniqueArticleHeadline'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
     }
 }

@@ -512,7 +512,7 @@ fn classify_one(
 
 fn select(conn: &Connection, force: bool, hash: &str, model: &str) -> Result<Vec<Candidate>> {
     let mut stmt = conn.prepare(
-        "SELECT p.id, p.text, q.text
+        "SELECT p.id, p.text, q.text, p.raw_tweet, q.raw_tweet
            FROM bookmarks b
            JOIN posts p ON p.id = b.post_id
            LEFT JOIN posts q ON q.id = p.quoted_id
@@ -534,19 +534,53 @@ fn select(conn: &Connection, force: bool, hash: &str, model: &str) -> Result<Vec
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
+        let raw: Option<String> = row.get(3)?;
+        let quoted_raw: Option<String> = row.get(4)?;
+        let text = enrich_candidate_text(row.get::<_, Option<String>>(1)?.unwrap_or_default(), raw.as_deref());
+        let quoted = row
+            .get::<_, Option<String>>(2)?
+            .map(|qt| enrich_candidate_text(qt, quoted_raw.as_deref()));
         out.push(Candidate {
-            image: image_of(conn, &id)?,
+            image: image_of(conn, &id, raw.as_deref())?,
             id,
-            text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            quoted: row.get(2)?,
+            text,
+            quoted,
         });
     }
     Ok(out)
 }
 
-/// The preview to send for a post: a photo if it has one, else a video poster.
-fn image_of(conn: &Connection, post_id: &str) -> Result<Option<Image>> {
-    let row: Option<(String, String)> = conn
+fn enrich_candidate_text(text: String, raw_tweet: Option<&str>) -> String {
+    let Some(raw) = raw_tweet.filter(|r| r.contains("article_results")) else {
+        return text;
+    };
+    let Some(tweet) = crate::db::read::parse_stored_tweet(raw) else {
+        return text;
+    };
+    let Some(article) = tweet.article else {
+        return text;
+    };
+    let body = article.body_text();
+    let excerpt: String = body.chars().take(1800).collect();
+    let summary = if excerpt.is_empty() {
+        format!("Article: {}", article.title)
+    } else if article.title.is_empty() {
+        excerpt
+    } else {
+        format!("Article: {}\n{}", article.title, excerpt)
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with("https://t.co/") {
+        summary
+    } else {
+        format!("{trimmed}\n\n{summary}")
+    }
+}
+
+/// The preview to send for a post: a photo if it has one, else a video poster,
+/// else an X Article cover image.
+fn image_of(conn: &Connection, post_id: &str, raw_tweet: Option<&str>) -> Result<Option<Image>> {
+    let mut row: Option<(String, String)> = conn
         .query_row(
             "SELECT mb.blob_hash, mb.mime
                FROM media m
@@ -558,6 +592,23 @@ fn image_of(conn: &Connection, post_id: &str) -> Result<Option<Image>> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+
+    if row.is_none() {
+        if let Some(cover_url) = raw_tweet
+            .filter(|r| r.contains("article_results"))
+            .and_then(crate::db::read::parse_stored_tweet)
+            .and_then(|t| t.article)
+            .and_then(|a| a.cover_url)
+        {
+            row = conn
+                .query_row(
+                    "SELECT blob_hash, mime FROM media_blobs WHERE url = ?1 LIMIT 1",
+                    params![cover_url],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+        }
+    }
 
     let Some((hash, mime)) = row else { return Ok(None) };
     let Some(format) = format_for(&mime) else { return Ok(None) };

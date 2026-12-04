@@ -211,6 +211,134 @@ pub struct Card {
     pub image_height: Option<i64>,
 }
 
+/// Structural block type inside a full X Article's Draft.js `content_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArticleBlockKind {
+    Paragraph,
+    Heading1,
+    Heading2,
+    Heading3,
+    Blockquote,
+    BulletItem,
+    OrderedItem,
+    Code,
+    Divider,
+    Image,
+    Embed,
+}
+
+/// Inline formatting span within an article text block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleSpan {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub code: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
+    #[serde(default)]
+    pub href: Option<String>,
+}
+
+/// One rendered block inside an X Article.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleBlock {
+    pub kind: ArticleBlockKind,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub spans: Vec<ArticleSpan>,
+    #[serde(default)]
+    pub media_url: Option<String>,
+    #[serde(default)]
+    pub media_width: Option<i64>,
+    #[serde(default)]
+    pub media_height: Option<i64>,
+    #[serde(default)]
+    pub media_blob: Option<MediaBlob>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub embed_url: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// An inline media asset attached to an X Article.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleMedia {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub alt_text: Option<String>,
+    #[serde(default)]
+    pub width: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+    #[serde(default)]
+    pub blob: Option<MediaBlob>,
+}
+
+/// Long-form X Article (`article.article_results.result`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Article {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub preview_text: Option<String>,
+    #[serde(default)]
+    pub plain_text: Option<String>,
+    #[serde(default)]
+    pub blocks: Vec<ArticleBlock>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub cover_width: Option<i64>,
+    #[serde(default)]
+    pub cover_height: Option<i64>,
+    #[serde(default)]
+    pub cover_blob: Option<MediaBlob>,
+    #[serde(default)]
+    pub media: Vec<ArticleMedia>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub has_full_body: bool,
+}
+
+impl Article {
+    /// Best plain-text body available for indexing and summarization.
+    pub fn body_text(&self) -> String {
+        if let Some(pt) = self.plain_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return pt.to_string();
+        }
+        let joined: Vec<&str> = self
+            .blocks
+            .iter()
+            .map(|b| b.text.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+        self.preview_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metrics {
@@ -247,6 +375,9 @@ pub struct Tweet {
     pub metrics: Metrics,
     pub media: Vec<Media>,
     pub card: Option<Card>,
+    /// Long-form X Article attached to this post, when present.
+    #[serde(default)]
+    pub article: Option<Article>,
     /// The quoted post, when this tweet quotes one.
     pub quoted: Option<Box<Tweet>>,
     /// Which parser version produced this. Stored with the row so a future

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.7
+// @version      0.4.8
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -64,13 +64,16 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.7',
+    scriptVersion: '0.4.8',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
     // regex is the single highest-leverage line in the file: X rotates hashes
     // every 2-4 weeks, and a matcher built on them breaks every time.
     opPattern: /^(Bookmarks|BookmarkSearch|BookmarkFolderTimeline|BookmarkFoldersSlice)$/,
+    // Detail/article operations captured passively ONLY when they carry a full
+    // X Article body (`content_state.blocks` or `plain_text`).
+    articleOpPattern: /^(TweetDetail|TweetResultByRestId|.*Article.*)$/,
 
     portFirst: 8737,
     portLast: 8757,
@@ -440,7 +443,7 @@
       return false;
     }
     seen.lastOp = op;
-    if (CFG.opPattern.test(op)) {
+    if (isCapturedOperation(url)) {
       seen.matched++;
       return true;
     }
@@ -475,6 +478,18 @@
   function isBookmarkOperation(url) {
     const op = operationName(url);
     return op !== null && CFG.opPattern.test(op);
+  }
+
+  function isArticleOperation(url) {
+    const op = operationName(url);
+    return op !== null && CFG.articleOpPattern.test(op);
+  }
+
+  function isCapturedOperation(url) {
+    const kind = routeKind();
+    if (kind === 'bookmarks') return isBookmarkOperation(url) || isArticleOperation(url);
+    if (kind === 'article') return isArticleOperation(url);
+    return false;
   }
 
   /**
@@ -549,6 +564,41 @@
 
   // ── capture: the hot path ──────────────────────────────────────────────────
 
+  /**
+   * Detect whether a GraphQL payload carries at least one full X Article body
+   * (`content_state.blocks` or `plain_text`). Used to keep passive detail
+   * capture strictly scoped to full articles so normal tweets create zero noise.
+   */
+  function hasArticleBody(parsed) {
+    let found = false;
+    const walk = (node, depth) => {
+      if (found || depth > 24 || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+      const art = (node.article_results && node.article_results.result) || null;
+      const candidate =
+        art || (node.content_state || node.plain_text ? node : null);
+      if (candidate && typeof candidate === 'object') {
+        const blocks = candidate.content_state && candidate.content_state.blocks;
+        const plain = candidate.plain_text;
+        if (
+          (Array.isArray(blocks) && blocks.length > 0) ||
+          (typeof plain === 'string' && plain.trim().length > 0)
+        ) {
+          found = true;
+          return;
+        }
+      }
+      for (const k in node) walk(node[k], depth + 1);
+    };
+    try {
+      walk(parsed, 0);
+    } catch (_) {}
+    return found;
+  }
+
   function onBody(url, text, via) {
     try {
       if (typeof text !== 'string' || text.length === 0) return;
@@ -566,6 +616,33 @@
         return;
       }
 
+      const op = operationName(url) || 'Bookmarks';
+      if (CFG.articleOpPattern.test(op) && !CFG.opPattern.test(op)) {
+        if (!hasArticleBody(parsed)) return;
+
+        const hash = bodyHash(text);
+        if (queue.firstSight(hash)) {
+          queue.push(
+            JSON.stringify({
+              v: CFG.wireVersion,
+              kind: 'page',
+              captured_at: Math.floor(Date.now() / 1000),
+              op: op,
+              via: via,
+              existing_only: true,
+              raw: parsed,
+            })
+          );
+          session.pages++;
+          session.posts++;
+          render();
+          log.info('captured full article enrichment', op);
+        }
+        sendMedia(parsed, { onlyArticles: true });
+        scheduleFlush();
+        return;
+      }
+
       const info = peek(parsed, 0);
       if (!info.sawTimeline) {
         log.info('no timeline instructions, ignored');
@@ -574,7 +651,6 @@
 
       const hash = bodyHash(text);
       if (queue.firstSight(hash)) {
-        const op = operationName(url) || 'Bookmarks';
         const line = JSON.stringify({
           v: CFG.wireVersion,
           kind: 'page',
@@ -661,31 +737,55 @@
    * modules and quoted posts carry real tweets too, and a saved post that
    * quotes a photo should show both pictures.
    */
-  function collectMedia(parsed) {
+  function collectMedia(parsed, opts) {
+    const onlyArticles = !!(opts && opts.onlyArticles);
     const out = [];
     const seen = new Set();
 
-    const walk = (node, depth) => {
+    const pushUrl = (postId, url, extra) => {
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      out.push(Object.assign({ postId: postId ? String(postId) : null, url: String(url) }, extra || {}));
+    };
+
+    const walk = (node, depth, currentPostId) => {
       if (depth > 24 || node === null || typeof node !== 'object') return;
       if (Array.isArray(node)) {
-        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1, currentPostId);
         return;
       }
 
       const legacy = node.legacy;
-      if (legacy && typeof legacy === 'object') {
+      const postId = node.rest_id || (legacy && legacy.id_str) || currentPostId || null;
+
+      if (!onlyArticles && legacy && typeof legacy === 'object') {
         let list = legacy.extended_entities && legacy.extended_entities.media;
         if (!Array.isArray(list) || list.length === 0) {
           list = legacy.entities && legacy.entities.media;
         }
-        const postId = node.rest_id || legacy.id_str;
         if (Array.isArray(list) && postId) {
           for (let i = 0; i < list.length; i++) {
             const m = list[i];
             const url = m && (m.media_url_https || m.media_url);
-            if (!url || seen.has(url)) continue;
-            seen.add(url);
-            out.push({ postId: String(postId), url: String(url) });
+            pushUrl(postId, url);
+          }
+        }
+      }
+
+      const art = node.article && node.article.article_results && node.article.article_results.result;
+      const artObj = art || (node.cover_media || node.media_entities ? node : null);
+      if (artObj && typeof artObj === 'object') {
+        const cover =
+          (artObj.cover_media && artObj.cover_media.media_info && artObj.cover_media.media_info.original_img_url) ||
+          (artObj.cover_media && artObj.cover_media.media_url_https);
+        pushUrl(postId, cover);
+        if (Array.isArray(artObj.media_entities)) {
+          for (let i = 0; i < artObj.media_entities.length; i++) {
+            const me = artObj.media_entities[i];
+            const murl =
+              (me && me.media_info && me.media_info.original_img_url) ||
+              (me && me.media_url_https);
+            pushUrl(postId, murl);
           }
         }
       }
@@ -694,19 +794,21 @@
       // second post by the same author is a duplicate and costs nothing.
       // `avatar.image_url` is what the parser prefers, so it is preferred here
       // too — storing a blob under the fallback URL would never be found.
-      const avatar =
-        (node.avatar && node.avatar.image_url) ||
-        (legacy && legacy.profile_image_url_https);
-      if (avatar && !seen.has(avatar)) {
-        seen.add(avatar);
-        out.push({ postId: null, url: String(avatar), avatar: true });
+      if (!onlyArticles) {
+        const avatar =
+          (node.avatar && node.avatar.image_url) ||
+          (legacy && legacy.profile_image_url_https);
+        if (avatar && !seen.has(avatar)) {
+          seen.add(avatar);
+          out.push({ postId: null, url: String(avatar), avatar: true });
+        }
       }
 
-      for (const k in node) walk(node[k], depth + 1);
+      for (const k in node) walk(node[k], depth + 1, postId);
     };
 
     try {
-      walk(parsed, 0);
+      walk(parsed, 0, null);
     } catch (_) {
       /* a shape we did not expect is never a reason to fail a capture */
     }
@@ -792,9 +894,9 @@
   }
 
   /** Queue every thumbnail on this page that has not already been sent. */
-  function sendMedia(parsed) {
+  function sendMedia(parsed, opts) {
     if (!mediaWorks()) return;
-    const items = collectMedia(parsed);
+    const items = collectMedia(parsed, opts);
     if (!items.length) return;
 
     const seen = mediaSeenSet();
@@ -942,7 +1044,7 @@
             try {
               if (self.status < 200 || self.status >= 300) return;
               const url = self.__xdlUrl || '';
-              if (!isBookmarkOperation(url)) return;
+              if (!isCapturedOperation(url)) return;
               // responseText throws for arraybuffer/blob response types.
               const type = self.responseType;
               if (type && type !== 'text' && type !== 'json') return;
@@ -1004,11 +1106,21 @@
     }
   }
 
+  function routeKind() {
+    const p = pathname();
+    if (typeof p !== 'string') return null;
+    if (CFG.activeRoutes.some((r) => p === r || p.startsWith(r + '/'))) {
+      return 'bookmarks';
+    }
+    if (/^\/i\/article(\/|$)/.test(p) || /^\/[^/]+\/(article|status)\/\d+/.test(p)) {
+      return 'article';
+    }
+    return null;
+  }
+
   /** Is the current route one this script does any work on? */
   function routeIsActive() {
-    const p = pathname();
-    if (typeof p !== 'string') return false;
-    return CFG.activeRoutes.some((r) => p === r || p.startsWith(r + '/'));
+    return routeKind() !== null;
   }
 
   function installHooks() {

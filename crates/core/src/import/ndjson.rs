@@ -69,6 +69,8 @@ enum Line {
         captured_at: Option<Value>,
         #[serde(default)]
         op: Option<String>,
+        #[serde(default)]
+        existing_only: bool,
         raw: Value,
     },
     /// A single tweet, e.g. from continuous capture.
@@ -163,6 +165,7 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                 v,
                 captured_at,
                 op,
+                existing_only,
                 raw,
             }) => {
                 recognised += 1;
@@ -176,13 +179,24 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                 // import path, not the live-capture path, so the stored
                 // envelope being a re-serialization is acceptable.
                 let body = serde_json::to_string(&raw)?;
-                match write::store_payload(
-                    conn,
-                    &body,
-                    op.as_deref().or(Some("Bookmarks")),
-                    SOURCE_CAPTURE,
-                    at,
-                ) {
+                let res = if existing_only {
+                    write::store_enrichment_payload(
+                        conn,
+                        &body,
+                        op.as_deref().or(Some("TweetDetail")),
+                        SOURCE_CAPTURE,
+                        at,
+                    )
+                } else {
+                    write::store_payload(
+                        conn,
+                        &body,
+                        op.as_deref().or(Some("Bookmarks")),
+                        SOURCE_CAPTURE,
+                        at,
+                    )
+                };
+                match res {
                     Ok(s) => summary.stats.merge(s),
                     Err(e) => summary.problems.push(format!("line {}: {e}", lineno + 1)),
                 }
@@ -323,7 +337,10 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                             Ok(true) => {
                                 summary.stats.media += 1;
                                 match post_id.as_deref() {
-                                    Some(p) => summary.stats.touched.push(p.to_string()),
+                                    Some(p) => {
+                                        summary.stats.touched.push(p.to_string());
+                                        summary.stats.touched.extend(write::post_ids_quoting(conn, p)?);
+                                    }
                                     // A profile picture belongs to no single
                                     // post; every post by that account has to
                                     // repaint, or the avatar only shows up
