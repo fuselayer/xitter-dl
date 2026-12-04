@@ -188,6 +188,10 @@ export interface PairingInfo {
   lastCaptureAt: number | null;
   /** The version the last batch reported. `null` until one arrives. */
   scriptVersion: string | null;
+  /** The userscript version bundled inside this build of xitter-dl. */
+  bundledScriptVersion: string;
+  /** True when the connected userscript is older than the bundled version. */
+  scriptUpdateAvailable: boolean;
 }
 
 /** What one ingested batch did. Mirrors `bridge::CaptureReport` in Rust. */
@@ -237,6 +241,14 @@ export async function pairingHide(): Promise<PairingInfo> {
  */
 export async function pairingRevoke(): Promise<PairingInfo> {
   return invoke<PairingInfo>('pairing_revoke');
+}
+
+/**
+ * Open a short-lived loopback URL for the bundled userscript in the default
+ * browser so Tampermonkey can install or update it in one click.
+ */
+export async function scriptInstallOpen(): Promise<void> {
+  await invoke('script_install_open');
 }
 
 /**

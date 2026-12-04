@@ -47,6 +47,7 @@ use crate::import::ImportSummary;
 
 use super::http::{self, ReadError, Request};
 use super::pairing::Pairing;
+use super::script::{self, ScriptInstallGate};
 
 /// Default port. High, unregistered, and memorable enough to recognise.
 pub const DEFAULT_PORT: u16 = 8737;
@@ -155,6 +156,7 @@ impl Default for BridgeOptions {
 pub struct Bridge {
     port: u16,
     stop: Arc<AtomicBool>,
+    install_gate: Arc<Mutex<ScriptInstallGate>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -175,11 +177,13 @@ impl Bridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let install_gate = Arc::new(Mutex::new(ScriptInstallGate::new()));
+        let thread_gate = Arc::clone(&install_gate);
 
         let thread = std::thread::Builder::new()
             .name("xdl-bridge".into())
             .spawn(move || {
-                let ctx = Ctx { port, pairing, ingest, notify };
+                let ctx = Ctx { port, pairing, install_gate: thread_gate, ingest, notify };
                 // Errors here are per-connection and already answered to the
                 // client. The loop itself only exits on shutdown.
                 while !thread_stop.load(Ordering::Relaxed) {
@@ -199,11 +203,28 @@ impl Bridge {
             })
             .map_err(|e| Error::io("<bridge thread>", e))?;
 
-        Ok(Self { port, stop, thread: Some(thread) })
+        Ok(Self { port, stop, install_gate, thread: Some(thread) })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Mint a short-lived loopback URL that serves the compiled-in userscript
+    /// so Tampermonkey can install or update it in one click.
+    pub fn issue_script_install_url(&self) -> Result<String> {
+        let token = {
+            let mut gate = self
+                .install_gate
+                .lock()
+                .map_err(|_| Error::invalid("install gate lock poisoned"))?;
+            gate.issue(crate::now())?
+        };
+        Ok(format!(
+            "http://127.0.0.1:{}/install/{token}/{}",
+            self.port,
+            script::SCRIPT_FILENAME
+        ))
     }
 
     /// Stop serving and wait for the thread to finish.
@@ -252,8 +273,18 @@ fn bind_with_fallback(preferred: u16, fallback: u16) -> Result<(TcpListener, u16
 struct Ctx {
     port: u16,
     pairing: Arc<Mutex<Pairing>>,
+    install_gate: Arc<Mutex<ScriptInstallGate>>,
     ingest: Ingest,
     notify: Notify,
+}
+
+enum Response {
+    Json(u16, serde_json::Value),
+    Script {
+        status: u16,
+        body: &'static [u8],
+        head_only: bool,
+    },
 }
 
 fn serve_one(stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
@@ -294,7 +325,14 @@ fn serve_one(stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
     };
 
     match route(&req, ctx) {
-        Ok((status, body)) => http::write_json(&mut writer, status, &body),
+        Ok(Response::Json(status, body)) => http::write_json(&mut writer, status, &body),
+        Ok(Response::Script { status, body, head_only }) => {
+            if head_only {
+                http::write_head(&mut writer, status, "text/javascript; charset=utf-8", body.len())
+            } else {
+                http::write_response(&mut writer, status, "text/javascript; charset=utf-8", body)
+            }
+        }
         Err((status, message)) => {
             if status == 401 {
                 (ctx.notify)(BridgeEvent::Rejected {
@@ -312,10 +350,10 @@ fn err_json(message: &str) -> serde_json::Value {
 }
 
 /// Route one request. `Err((status, message))` is a refusal with a reason.
-fn route(req: &Request, ctx: &Ctx) -> std::result::Result<(u16, serde_json::Value), (u16, String)> {
+fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String)> {
     match (req.method.as_str(), req.path()) {
         // ---- unauthenticated, and deliberately says nothing ----
-        ("GET", "/v1/hello") => Ok((
+        ("GET", "/v1/hello") => Ok(Response::Json(
             200,
             serde_json::json!({
                 "app": "xitter-dl",
@@ -347,7 +385,7 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<(u16, serde_json::Valu
 
             (ctx.notify)(BridgeEvent::Paired { label, at: now });
 
-            Ok((
+            Ok(Response::Json(
                 200,
                 serde_json::json!({ "ok": true, "v": 1, "secret": secret, "port": ctx.port }),
             ))
@@ -361,7 +399,16 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<(u16, serde_json::Valu
                 .lock()
                 .map(|p| p.is_paired())
                 .unwrap_or(false);
-            Ok((200, serde_json::json!({ "ok": true, "v": 1, "paired": paired, "port": ctx.port })))
+            Ok(Response::Json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "v": 1,
+                    "paired": paired,
+                    "port": ctx.port,
+                    "bundledScriptVersion": script::bundled_script_version(),
+                }),
+            ))
         }
 
         // ---- authenticated: the actual capture handoff ----
@@ -386,7 +433,45 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<(u16, serde_json::Valu
             let mut value = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
             value["ok"] = serde_json::json!(true);
             value["port"] = serde_json::json!(ctx.port);
-            Ok((200, value))
+            value["bundledScriptVersion"] = serde_json::json!(script::bundled_script_version());
+            Ok(Response::Json(200, value))
+        }
+
+        // ---- gated loopback userscript installer ----
+        (method, path) if path.starts_with("/install/") => {
+            let suffix = format!("/{}", script::SCRIPT_FILENAME);
+            let Some(token) = path
+                .strip_prefix("/install/")
+                .and_then(|s| s.strip_suffix(&suffix))
+            else {
+                return Err((404, "no such endpoint".into()));
+            };
+            if token.is_empty() || token.contains('/') {
+                return Err((404, "no such endpoint".into()));
+            }
+            let valid = {
+                let gate = ctx
+                    .install_gate
+                    .lock()
+                    .map_err(|_| (500u16, "state poisoned".to_string()))?;
+                gate.verify(token, crate::now())
+            };
+            if !valid {
+                return Err((404, "no such endpoint".into()));
+            }
+            match method {
+                "GET" => Ok(Response::Script {
+                    status: 200,
+                    body: script::BUNDLED_SCRIPT.as_bytes(),
+                    head_only: false,
+                }),
+                "HEAD" => Ok(Response::Script {
+                    status: 200,
+                    body: script::BUNDLED_SCRIPT.as_bytes(),
+                    head_only: true,
+                }),
+                _ => Err((405, format!("{method} is not allowed here"))),
+            }
         }
 
         // ---- known path, wrong method ----
@@ -787,5 +872,79 @@ mod tests {
     fn a_probe_is_capped_so_it_cannot_be_used_to_echo_something_huge() {
         let big = format!("probe={}", "a".repeat(5000));
         assert_eq!(probe_value(&big).len(), 128);
+    }
+
+    #[test]
+    fn script_install_endpoint_requires_active_token_and_serves_bundled_script() {
+        let (mut b, _, _) = start_test_bridge();
+
+        // Closed by default.
+        let (s0, _) = get(b.port(), &format!("/install/notatoken/{}", script::SCRIPT_FILENAME), None);
+        assert_eq!(s0, 404);
+
+        let url = b.issue_script_install_url().unwrap();
+        let expected_prefix = format!("http://127.0.0.1:{}/install/", b.port());
+        let path = url.strip_prefix(&format!("http://127.0.0.1:{}", b.port())).unwrap();
+        assert!(url.starts_with(&expected_prefix));
+        assert!(path.ends_with(&format!("/{}", script::SCRIPT_FILENAME)));
+
+        // Wrong token stays 404.
+        let (s_bad, _) = get(b.port(), &format!("/install/wrongtoken/{}", script::SCRIPT_FILENAME), None);
+        assert_eq!(s_bad, 404);
+
+        // Valid token serves exact bundled userscript over GET and works twice
+        // (browser open + Tampermonkey fetch).
+        for _ in 0..2 {
+            let full = raw(b.port(), &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+            assert_eq!(full.0, 200);
+            assert_eq!(full.1, script::BUNDLED_SCRIPT);
+        }
+
+        // Verify response headers directly on GET and HEAD.
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .unwrap();
+        s.flush().unwrap();
+        let mut head_buf = String::new();
+        let _ = s.read_to_string(&mut head_buf);
+        let (head, body) = head_buf.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("Content-Type: text/javascript; charset=utf-8\r\n"), "{head}");
+        assert!(head.contains("Cache-Control: no-store\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("Content-Length: {}\r\n", script::BUNDLED_SCRIPT.len())),
+            "{head}"
+        );
+        assert!(body.is_empty(), "HEAD must not send a body");
+
+        // Non-GET/HEAD methods are rejected.
+        let (s_post, _) = post(b.port(), path, "{}", None);
+        assert_eq!(s_post, 405);
+
+        b.stop();
+    }
+
+    #[test]
+    fn authenticated_endpoints_report_bundled_script_version() {
+        let (mut b, pairing, _) = start_test_bridge();
+        let secret = pairing.lock().unwrap().secret().to_string();
+
+        let (s_status, body_status) = get(b.port(), "/v1/status", Some(&secret));
+        assert_eq!(s_status, 200);
+        let v_status: serde_json::Value = serde_json::from_str(&body_status).unwrap();
+        assert_eq!(v_status["bundledScriptVersion"], script::bundled_script_version());
+
+        let (s_cap, body_cap) = post(
+            b.port(),
+            "/v1/capture",
+            r#"{"v":1,"kind":"bookmark","captured_at":1000}"#,
+            Some(&secret),
+        );
+        assert_eq!(s_cap, 200);
+        let v_cap: serde_json::Value = serde_json::from_str(&body_cap).unwrap();
+        assert_eq!(v_cap["bundledScriptVersion"], script::bundled_script_version());
+
+        b.stop();
     }
 }

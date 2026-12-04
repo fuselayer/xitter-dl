@@ -45,7 +45,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
  * `fetchImpl` is installed *before* the script evaluates, because the script
  * captures `window.fetch` at hook time — as it must, to run at document-start.
  */
-function makeWorld({ fetchImpl, xhrImpl, media } = {}) {
+function makeWorld({ fetchImpl, xhrImpl, media, captureReply } = {}) {
   const values = new Map();
   const requests = [];
 
@@ -117,7 +117,9 @@ function makeWorld({ fetchImpl, xhrImpl, media } = {}) {
           } else if (opts.url.includes('/v1/capture')) {
             opts.onload({
               status: 200,
-              responseText: JSON.stringify({ ok: true, seen: 1, new: 1, updated: 0 }),
+              responseText: JSON.stringify(
+                captureReply || { ok: true, seen: 1, new: 1, updated: 0 }
+              ),
             });
           } else if (opts.url.includes('/v1/pair')) {
             opts.onload({ status: 401, responseText: JSON.stringify({ error: 'nope' }) });
@@ -580,4 +582,19 @@ test('header @version matches CFG.scriptVersion', () => {
   const cfgVersion = SCRIPT.match(/scriptVersion:\s*'([^']+)'/)?.[1];
   assert.ok(headerVersion, 'expected @version in userscript header');
   assert.equal(cfgVersion, headerVersion, 'CFG.scriptVersion drifted from @version');
+});
+
+test('capture handles bundledScriptVersion notice without disrupting delivery', async () => {
+  const world = makeWorld({
+    fetchImpl: async () => fakeResponse(PAGE),
+    captureReply: { ok: true, seen: 1, new: 1, updated: 0, bundledScriptVersion: '0.5.0' },
+  });
+  world.values.set('secret', 's'.repeat(64));
+
+  await world.win.fetch(BOOKMARKS_URL('AAA111'));
+  await wait(1800);
+
+  const captures = world.requests.filter((r) => r.url.includes('/v1/capture'));
+  assert.equal(captures.length, 1);
+  assert.equal(queued(world.values).length, 0, 'queue must drain cleanly');
 });

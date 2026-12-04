@@ -36,6 +36,8 @@
   // Two clicks for unpair: the first arms it, four seconds of inaction disarms.
   let confirmUnpair = $state(false);
   let confirmTimer: ReturnType<typeof setTimeout> | undefined;
+  let installNote = $state<string | null>(null);
+  let installTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Active means bytes arrived recently, not that a secret exists. */
   const ACTIVE_WINDOW = 180;
@@ -101,12 +103,20 @@
             .catch(() => {});
         } else if (event.type === 'captured') {
           now = Math.floor(Date.now() / 1000);
+          const versionChanged =
+            event.scriptVersion != null && event.scriptVersion !== info?.scriptVersion;
           if (info) {
             info = {
               ...info,
               lastCaptureAt: now,
               scriptVersion: event.scriptVersion ?? info.scriptVersion,
             };
+          }
+          if (versionChanged) {
+            void api
+              .pairingStatus()
+              .then((next) => alive && apply(next))
+              .catch(() => {});
           }
         }
       })
@@ -120,6 +130,7 @@
       alive = false;
       clearInterval(timer);
       clearTimeout(confirmTimer);
+      clearTimeout(installTimer);
       off?.();
       // A code left valid behind a collapsed panel is a code nobody is watching.
       if (showCode) void api.pairingHide().catch(() => {});
@@ -191,6 +202,18 @@
       error = String(e);
     }
   }
+
+  async function installScript() {
+    error = null;
+    try {
+      await api.scriptInstallOpen();
+      installNote = 'Opened in your browser — click Update/Install in Tampermonkey.';
+      clearTimeout(installTimer);
+      installTimer = setTimeout(() => (installNote = null), 8000);
+    } catch (e) {
+      error = String(e);
+    }
+  }
 </script>
 
 <section class="conn">
@@ -225,6 +248,15 @@
       </p>
     {/if}
 
+    {#if info.scriptUpdateAvailable}
+      <button class="primary wide" onclick={installScript}>
+        Update userscript ({info.scriptVersion} → {info.bundledScriptVersion})
+      </button>
+    {/if}
+    {#if installNote}
+      <p class="meta">{installNote}</p>
+    {/if}
+
     {#if showCode}
       <div class="code-row">
         <div class="code">{info.formattedCode ?? '——'}</div>
@@ -240,21 +272,38 @@
         into the pill on x.com
       </p>
       <p class="meta">Receiver {info.address}</p>
-      <button class="ghost small" onclick={closeCode}>Done</button>
+      <div class="row">
+        <button class="ghost small" onclick={closeCode}>Done</button>
+        {#if !info.scriptUpdateAvailable}
+          <button class="ghost small" onclick={installScript}>
+            Install userscript (v{info.bundledScriptVersion})
+          </button>
+        {/if}
+      </div>
     {:else if active}
       <div class="row">
         <button class="ghost small" onclick={openCode}>Add browser</button>
+        {#if !info.scriptUpdateAvailable}
+          <button class="ghost small" onclick={installScript}>Reinstall script</button>
+        {/if}
         <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
           {confirmUnpair ? 'Sure?' : 'Unpair'}
         </button>
       </div>
     {:else}
       <button class="primary wide" onclick={openCode}>Connect browser</button>
-      {#if paired}
-        <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
-          {confirmUnpair ? 'Sure?' : 'Unpair'}
-        </button>
-      {/if}
+      <div class="row">
+        {#if !info.scriptUpdateAvailable}
+          <button class="ghost small" onclick={installScript}>
+            Install userscript (v{info.bundledScriptVersion})
+          </button>
+        {/if}
+        {#if paired}
+          <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
+            {confirmUnpair ? 'Sure?' : 'Unpair'}
+          </button>
+        {/if}
+      </div>
     {/if}
   {/if}
 </section>
@@ -329,6 +378,7 @@
   }
   .row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
   }

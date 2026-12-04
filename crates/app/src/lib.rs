@@ -805,6 +805,10 @@ pub struct PairingInfo {
     /// The version the last batch carried, e.g. `0.4.3`. `None` until a batch
     /// arrives (or for a script too old to send the header).
     script_version: Option<String>,
+    /// The userscript version compiled into this app binary.
+    bundled_script_version: String,
+    /// True when the active browser reported an older script than bundled.
+    script_update_available: bool,
 }
 
 fn snapshot(state: &AppState) -> Result<PairingInfo, String> {
@@ -812,6 +816,15 @@ fn snapshot(state: &AppState) -> Result<PairingInfo, String> {
     let p = state.pairing.lock().map_err(|_| "pairing lock poisoned")?;
     let code = p.current_code(now).map(str::to_string);
     let port = state.port();
+    let script_version = state
+        .last_script_version
+        .lock()
+        .ok()
+        .and_then(|v| v.clone());
+    let bundled = xdl_core::bridge::bundled_script_version();
+    let script_update_available = script_version
+        .as_deref()
+        .is_some_and(|v| xdl_core::bridge::version_is_older(v, bundled));
     Ok(PairingInfo {
         port,
         address: format!("http://127.0.0.1:{port}"),
@@ -825,11 +838,9 @@ fn snapshot(state: &AppState) -> Result<PairingInfo, String> {
             0 => None,
             at => Some(at),
         },
-        script_version: state
-            .last_script_version
-            .lock()
-            .ok()
-            .and_then(|v| v.clone()),
+        script_version,
+        bundled_script_version: bundled.to_string(),
+        script_update_available,
     })
 }
 
@@ -878,6 +889,22 @@ fn pairing_revoke(state: State<'_, AppState>) -> Result<PairingInfo, String> {
         persist_pairing(state.pairing_path(), &p);
     }
     snapshot(&state)
+}
+
+/// Mint a short-lived local URL for the bundled userscript and hand it
+/// directly to the OS browser so Tampermonkey can install or update in one click.
+///
+/// The token stays in Rust + browser memory and never crosses into the webview.
+#[tauri::command]
+fn script_install_open(state: State<'_, AppState>) -> Result<(), String> {
+    let url = {
+        let slot = state.bridge.lock().map_err(|_| "bridge lock poisoned")?;
+        let Some(bridge) = slot.as_ref() else {
+            return Err("capture receiver is not running".into());
+        };
+        bridge.issue_script_install_url().map_err(err)?
+    };
+    open_external(url)
 }
 
 // ── the bridge ───────────────────────────────────────────────────────────────
@@ -1055,6 +1082,7 @@ pub fn run() {
             pairing_show,
             pairing_hide,
             pairing_revoke,
+            script_install_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running xitter-dl");

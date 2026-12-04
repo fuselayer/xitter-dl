@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.5
+// @version      0.4.6
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -64,7 +64,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.5',
+    scriptVersion: '0.4.6',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -1230,6 +1230,9 @@
           try {
             report = JSON.parse(r.responseText);
           } catch (_) {}
+          if (typeof report.bundledScriptVersion === 'string' && report.bundledScriptVersion.trim()) {
+            appScriptVersion = report.bundledScriptVersion.trim();
+          }
           setStatus('ok', report);
         } else if (r.status === 401) {
           // The secret was revoked, or belongs to a previous install.
@@ -1287,6 +1290,27 @@
   let panelEl = null;
   let statusText = 'starting';
   let statusKind = 'idle';
+  let appScriptVersion = null;
+
+  function versionIsOlder(installed, bundled) {
+    if (typeof installed !== 'string' || typeof bundled !== 'string') return false;
+    const parse = (s) => {
+      const parts = s.trim().replace(/^[vV]/, '').split('.');
+      if (!parts.length || parts.some((p) => !/^\d+$/.test(p))) return null;
+      return parts.map((p) => Number(p));
+    };
+    const a = parse(installed);
+    const b = parse(bundled);
+    if (!a || !b) return false;
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      const x = a[i] || 0;
+      const y = b[i] || 0;
+      if (x < y) return true;
+      if (x > y) return false;
+    }
+    return false;
+  }
 
   function setStatus(kind, detail) {
     statusKind = kind;
@@ -1426,6 +1450,18 @@
       : 'Open the app, click Pair, and type the code it shows. You only do this once.';
     panelEl.appendChild(p);
 
+    if (appScriptVersion && versionIsOlder(CFG.scriptVersion, appScriptVersion)) {
+      const upd = W.document.createElement('p');
+      upd.className = 'err';
+      upd.textContent =
+        'Update available: xitter-dl has v' +
+        appScriptVersion +
+        ' (running v' +
+        CFG.scriptVersion +
+        '). Click Update userscript in the app.';
+      panelEl.appendChild(upd);
+    }
+
     if (!paired) {
       const row = W.document.createElement('div');
       row.className = 'row';
@@ -1542,7 +1578,12 @@
       const dot = W.document.createElement('span');
       dot.className = 'dot ' + dotClass;
       const label = W.document.createElement('span');
-      label.textContent = statusText + (queue.size() ? ' \u00b7 ' + queue.size() + ' queued' : '');
+      const updateTag =
+        appScriptVersion && versionIsOlder(CFG.scriptVersion, appScriptVersion)
+          ? ' \u00b7 update'
+          : '';
+      label.textContent =
+        statusText + (queue.size() ? ' \u00b7 ' + queue.size() + ' queued' : '') + updateTag;
       pillEl.appendChild(dot);
       pillEl.appendChild(label);
       if (panelEl && !panelEl.hidden) refreshPairingHint();

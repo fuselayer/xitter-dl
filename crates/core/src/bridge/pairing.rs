@@ -265,7 +265,7 @@ pub fn format_code(code: &str) -> String {
 ///
 /// The length is allowed to leak: both secrets here are fixed-length by
 /// construction, so the length carries no information.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -277,7 +277,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Hex-encode `n` bytes from the operating system CSPRNG.
-fn random_hex(n: usize) -> Result<String> {
+pub(super) fn random_hex(n: usize) -> Result<String> {
     let mut buf = vec![0u8; n];
     getrandom::fill(&mut buf)
         .map_err(|e| Error::invalid(format!("no system randomness available: {e}")))?;

@@ -352,6 +352,31 @@ fn read_line_bounded<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
+fn format_head(status: u16, content_type: &str, content_length: usize) -> String {
+    let reason = reason_phrase(status);
+    format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {content_length}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\
+         \r\n"
+    )
+}
+
+/// Write response headers (without a body) and flush, e.g. for `HEAD`.
+pub fn write_head(
+    out: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    content_length: usize,
+) -> std::io::Result<()> {
+    let head = format_head(status, content_type, content_length);
+    out.write_all(head.as_bytes())?;
+    out.flush()
+}
+
 /// Write a complete response and close the connection.
 pub fn write_response(
     out: &mut impl Write,
@@ -359,17 +384,7 @@ pub fn write_response(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let reason = reason_phrase(status);
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n\
-         \r\n",
-        body.len()
-    );
+    let head = format_head(status, content_type, body.len());
     out.write_all(head.as_bytes())?;
     out.write_all(body)?;
     out.flush()
