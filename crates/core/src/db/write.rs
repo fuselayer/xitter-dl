@@ -252,6 +252,91 @@ pub fn store_enrichment_payload(
     Ok(stats)
 }
 
+/// Store only specific tweets referenced by ID (for example, tweets embedded inside
+/// an X Article's Draft.js body), without marking them as bookmarks.
+///
+/// When `parent_post_id` is supplied, it (and any bookmark quoting it) is included
+/// in `stats.touched` so the open feed / article modal refreshes immediately.
+pub fn store_embedded_tweets(
+    conn: &Connection,
+    raw_text: &str,
+    op: Option<&str>,
+    embed_ids: &[String],
+    parent_post_id: Option<&str>,
+    source: &str,
+    observed_at: i64,
+) -> Result<IngestStats> {
+    if embed_ids.is_empty() {
+        return Ok(IngestStats::default());
+    }
+    let value: Value = serde_json::from_str(raw_text)?;
+    let extracted = x::extract(&value);
+    if extracted.tweets.is_empty() {
+        return Ok(IngestStats::default());
+    }
+
+    let wanted: std::collections::HashSet<&str> = embed_ids.iter().map(String::as_str).collect();
+    let matching: Vec<&Tweet> = extracted
+        .tweets
+        .iter()
+        .filter(|t| wanted.contains(t.id.as_str()))
+        .collect();
+    if matching.is_empty() {
+        return Ok(IngestStats::default());
+    }
+
+    let pid = payload_id(raw_text);
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO capture_payloads
+           (id, op, captured_at, cursor_after, bytes, tweet_count, raw)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            pid,
+            op,
+            observed_at,
+            extracted.bottom_cursor,
+            raw_text.len() as i64,
+            matching.len() as i64,
+            raw_text
+        ],
+    )?;
+
+    let mut stats = IngestStats {
+        seen: matching.len(),
+        payloads: inserted,
+        ..Default::default()
+    };
+
+    for tweet in matching {
+        let is_new = upsert_tweet(
+            conn,
+            tweet,
+            extracted.raw_of(&tweet.id),
+            source,
+            observed_at,
+            0,
+        )?;
+        if is_new {
+            stats.new += 1;
+        } else {
+            stats.updated += 1;
+        }
+        stats.touched.push(tweet.id.clone());
+
+        conn.execute(
+            "INSERT OR IGNORE INTO post_payloads (post_id, payload_id) VALUES (?1, ?2)",
+            params![tweet.id, pid],
+        )?;
+    }
+
+    if let Some(parent) = parent_post_id {
+        stats.touched.push(parent.to_owned());
+        stats.touched.extend(post_ids_quoting(conn, parent)?);
+    }
+
+    Ok(stats)
+}
+
 /// True for operations whose results *are* the user's bookmarks.
 ///
 /// `TweetDetail`, `HomeTimeline` and the rest are enrichment sources only.
@@ -1293,5 +1378,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn store_embedded_tweets_filters_to_requested_ids_and_touches_parent() {
+        let l = lib();
+        store_payload(l.conn(), &payload("parent article"), Some("Bookmarks"), SOURCE_CAPTURE, 1000).unwrap();
+
+        let batch = r#"{"data":{"tweetResult":[
+          {"result":{"__typename":"Tweet","rest_id":"777","core":{"user_results":{"result":{"rest_id":"90","core":{"name":"Bob","screen_name":"bob"}}}},"legacy":{"id_str":"777","full_text":"embedded tweet","entities":{"urls":[]}}}},
+          {"result":{"__typename":"Tweet","rest_id":"888","core":{"user_results":{"result":{"rest_id":"91","core":{"name":"Eve","screen_name":"eve"}}}},"legacy":{"id_str":"888","full_text":"unrelated tweet","entities":{"urls":[]}}}}
+        ]}}"#;
+
+        let stats = store_embedded_tweets(
+            l.conn(),
+            batch,
+            Some("TweetResultsByRestIds"),
+            &["777".to_string()],
+            Some("123"),
+            SOURCE_CAPTURE,
+            2000,
+        )
+        .unwrap();
+
+        assert_eq!(stats.seen, 1);
+        assert_eq!(stats.new, 1);
+        assert!(stats.touched.contains(&"777".to_string()));
+        assert!(stats.touched.contains(&"123".to_string()));
+
+        // Only tweet 777 stored (not 888), and 777 is NOT marked as a bookmark.
+        assert!(crate::db::read::get_post(l.conn(), "777").unwrap().is_some());
+        assert!(crate::db::read::get_post(l.conn(), "888").unwrap().is_none());
+        let bm_count: i64 = l
+            .conn()
+            .query_row("SELECT count(*) FROM bookmarks WHERE post_id='777'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bm_count, 0);
     }
 }

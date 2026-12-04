@@ -267,6 +267,10 @@ pub struct ArticleBlock {
     #[serde(default)]
     pub embed_url: Option<String>,
     #[serde(default)]
+    pub embed_tweet_id: Option<String>,
+    #[serde(default)]
+    pub embed_tweet: Option<Box<Tweet>>,
+    #[serde(default)]
     pub language: Option<String>,
 }
 

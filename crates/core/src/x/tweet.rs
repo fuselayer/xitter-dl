@@ -587,6 +587,8 @@ fn parse_article_blocks(cs: &Value, media_by_key: &HashMap<String, ArticleMedia>
             media_blob: None,
             caption: None,
             embed_url: None,
+            embed_tweet_id: None,
+            embed_tweet: None,
             language: None,
         });
     }
@@ -637,6 +639,8 @@ fn parse_atomic_block(
                 media_blob: None,
                 caption,
                 embed_url: None,
+                embed_tweet_id: None,
+                embed_tweet: None,
                 language: None,
             })
         }
@@ -650,6 +654,8 @@ fn parse_atomic_block(
             media_blob: None,
             caption: None,
             embed_url: None,
+            embed_tweet_id: None,
+            embed_tweet: None,
             language: None,
         }),
         "MARKDOWN" => {
@@ -665,6 +671,8 @@ fn parse_atomic_block(
                 media_blob: None,
                 caption: None,
                 embed_url: None,
+                embed_tweet_id: None,
+                embed_tweet: None,
                 language,
             })
         }
@@ -681,6 +689,8 @@ fn parse_atomic_block(
                 media_blob: None,
                 caption: None,
                 embed_url: Some(embed_url),
+                embed_tweet_id: Some(tweet_id.to_owned()),
+                embed_tweet: None,
                 language: None,
             })
         }
@@ -696,6 +706,8 @@ fn parse_atomic_block(
                 media_blob: None,
                 caption: None,
                 embed_url: Some(url),
+                embed_tweet_id: None,
+                embed_tweet: None,
                 language: None,
             })
         }
@@ -1211,6 +1223,7 @@ mod tests {
         assert_eq!(art.blocks[5].kind, ArticleBlockKind::Divider);
         assert_eq!(art.blocks[6].kind, ArticleBlockKind::Embed);
         assert_eq!(art.blocks[6].embed_url.as_deref(), Some("https://x.com/i/status/555"));
+        assert_eq!(art.blocks[6].embed_tweet_id.as_deref(), Some("555"));
     }
 
     #[test]

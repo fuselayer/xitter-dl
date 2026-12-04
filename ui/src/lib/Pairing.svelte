@@ -216,7 +216,7 @@
     error = null;
     try {
       await api.scriptInstallOpen();
-      installNote = 'Opened in your browser — click Update/Install in Tampermonkey.';
+      installNote = 'Opened updater in your browser — click Update in Tampermonkey.';
       clearTimeout(installTimer);
       installTimer = setTimeout(() => (installNote = null), 8000);
     } catch (e) {

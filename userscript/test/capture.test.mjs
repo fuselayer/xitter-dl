@@ -630,7 +630,7 @@ test('paired browser pings /v1/status on boot with X-Xdl-Version', async () => {
         } else if (opts.url.includes('/v1/status')) {
           opts.onload({
             status: 200,
-            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.9' }),
+            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.10' }),
           });
         } else {
           opts.onload({ status: 404, responseText: '{}' });
@@ -782,4 +782,98 @@ test('bookmarks page queues article cover_media thumbnail and article detail cap
   assert.ok(fetchedUrls.includes(inlineUrl));
   assert.ok(!fetchedUrls.includes(replyPhotoUrl), 'should ignore non-article media');
   assert.ok(!fetchedUrls.includes(avatarUrl), 'should ignore avatars in article enrichment');
+});
+
+test('article TWEET embeds trigger passive capture of TweetResultsByRestIds for referenced tweets only', async () => {
+  const embPhoto = 'https://pbs.twimg.com/media/emb777.jpg';
+  const embAva = 'https://pbs.twimg.com/profile_images/7/emb.jpg';
+  const otherPhoto = 'https://pbs.twimg.com/media/other888.jpg';
+  const otherAva = 'https://pbs.twimg.com/profile_images/8/other.jpg';
+  const fakeImg = { bytes: [0xff, 0xd8, 0xff, 0xe0], mime: 'image/jpeg' };
+
+  const articleBody = JSON.stringify({
+    data: {
+      tweetResult: {
+        result: {
+          __typename: 'Tweet',
+          rest_id: '500',
+          legacy: { id_str: '500', full_text: 'https://t.co/art' },
+          article: {
+            article_results: {
+              result: {
+                rest_id: '9500',
+                title: 'Article With Embeds',
+                content_state: {
+                  blocks: [
+                    { key: 'a', type: 'unstyled', text: 'See below' },
+                    { key: 'b', type: 'atomic', text: ' ', entityRanges: [{ offset: 0, length: 1, key: 0 }] },
+                  ],
+                  entityMap: [{ key: '0', value: { type: 'TWEET', data: { tweetId: '777' } } }],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const embedsBatch = JSON.stringify({
+    data: {
+      tweetResult: [
+        {
+          result: {
+            __typename: 'Tweet',
+            rest_id: '777',
+            core: { user_results: { result: { avatar: { image_url: embAva } } } },
+            legacy: {
+              id_str: '777',
+              full_text: 'embedded tweet',
+              extended_entities: { media: [{ media_url_https: embPhoto }] },
+            },
+          },
+        },
+        {
+          result: {
+            __typename: 'Tweet',
+            rest_id: '888',
+            core: { user_results: { result: { avatar: { image_url: otherAva } } } },
+            legacy: {
+              id_str: '888',
+              full_text: 'unrelated tweet',
+              extended_entities: { media: [{ media_url_https: otherPhoto }] },
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  const w = makeWorld({
+    pathname: '/someone/status/500',
+    fetchImpl: async (url) =>
+      url.includes('TweetResultsByRestIds') ? fakeResponse(embedsBatch) : fakeResponse(articleBody),
+    media: {
+      [`${embPhoto}?name=small`]: fakeImg,
+      [embAva]: fakeImg,
+      [`${otherPhoto}?name=small`]: fakeImg,
+      [otherAva]: fakeImg,
+    },
+  });
+
+  await w.win.fetch('https://x.com/i/api/graphql/AAA/TweetDetail?variables=%7B%7D');
+  await w.win.fetch('https://x.com/i/api/graphql/BBB/TweetResultsByRestIds?variables=%7B%7D');
+  await wait(120);
+
+  const q = queued(w.values);
+  const embedPage = q.find((l) => l.kind === 'page' && Array.isArray(l.embed_ids));
+  assert.ok(embedPage, 'matched TweetResultsByRestIds must queue an embed_ids page');
+  assert.deepEqual(embedPage.embed_ids, ['777']);
+  assert.equal(embedPage.parent_post_id, '500');
+
+  const urls = q.filter((l) => l.kind === 'media').map((l) => l.url);
+  assert.ok(urls.includes(embPhoto));
+  assert.ok(urls.includes(embAva));
+  assert.ok(!urls.includes(otherPhoto), 'must not fetch media for unreferenced tweet 888');
+  assert.ok(!urls.includes(otherAva), 'must not fetch avatar for unreferenced tweet 888');
 });

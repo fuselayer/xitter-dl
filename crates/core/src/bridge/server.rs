@@ -262,6 +262,19 @@ impl Drop for ConnGuard {
         ))
     }
 
+    /// Mint a short-lived loopback landing-page URL (`/install/<token>`) that
+    /// opens the Tampermonkey install prompt and displays live update progress.
+    pub fn issue_script_install_page_url(&self) -> Result<String> {
+        let token = {
+            let mut gate = self
+                .install_gate
+                .lock()
+                .map_err(|_| Error::invalid("install gate lock poisoned"))?;
+            gate.issue(crate::now())?
+        };
+        Ok(format!("http://127.0.0.1:{}/install/{token}", self.port))
+    }
+
     /// Stop serving and wait for the thread to finish.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -315,6 +328,7 @@ struct Ctx {
 
 enum Response {
     Json(u16, serde_json::Value),
+    Html(u16, String),
     Script {
         status: u16,
         body: &'static [u8],
@@ -361,6 +375,9 @@ fn serve_one(stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
 
     match route(&req, ctx) {
         Ok(Response::Json(status, body)) => http::write_json(&mut writer, status, &body),
+        Ok(Response::Html(status, html)) => {
+            http::write_response(&mut writer, status, "text/html; charset=utf-8", html.as_bytes())
+        }
         Ok(Response::Script { status, body, head_only }) => {
             if head_only {
                 http::write_head(&mut writer, status, "text/javascript; charset=utf-8", body.len())
@@ -550,39 +567,98 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
 
         // ---- gated loopback userscript installer ----
         (method, path) if path.starts_with("/install/") => {
-            let suffix = format!("/{}", script::SCRIPT_FILENAME);
-            let Some(token) = path
-                .strip_prefix("/install/")
-                .and_then(|s| s.strip_suffix(&suffix))
-            else {
+            let rest = path.strip_prefix("/install/").unwrap_or("");
+            if let Some((token, tail)) = rest.split_once('/') {
+                if token.is_empty() {
+                    return Err((404, "no such endpoint".into()));
+                }
+                if tail == script::SCRIPT_FILENAME {
+                    let now = crate::now();
+                    let valid = {
+                        let mut gate = ctx
+                            .install_gate
+                            .lock()
+                            .map_err(|_| (500u16, "state poisoned".to_string()))?;
+                        if method == "GET" {
+                            gate.mark_fetched(token, now)
+                        } else {
+                            gate.verify(token, now)
+                        }
+                    };
+                    if !valid {
+                        return Err((404, "no such endpoint".into()));
+                    }
+                    return match method {
+                        "GET" => Ok(Response::Script {
+                            status: 200,
+                            body: script::BUNDLED_SCRIPT.as_bytes(),
+                            head_only: false,
+                        }),
+                        "HEAD" => Ok(Response::Script {
+                            status: 200,
+                            body: script::BUNDLED_SCRIPT.as_bytes(),
+                            head_only: true,
+                        }),
+                        _ => Err((405, format!("{method} is not allowed here"))),
+                    };
+                }
+                if tail == "status" {
+                    if method != "GET" {
+                        return Err((405, format!("{method} is not allowed here")));
+                    }
+                    let fetched = {
+                        let gate = ctx
+                            .install_gate
+                            .lock()
+                            .map_err(|_| (500u16, "state poisoned".to_string()))?;
+                        gate.status(token, crate::now())
+                    };
+                    let Some(script_fetched) = fetched else {
+                        return Err((404, "no such endpoint".into()));
+                    };
+                    let active_version = ctx
+                        .pairing
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.effective_script_version().map(str::to_owned));
+                    let target = script::bundled_script_version();
+                    let up_to_date = active_version
+                        .as_deref()
+                        .is_some_and(|v| !target.is_empty() && !script::version_is_older(v, target));
+                    return Ok(Response::Json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "scriptFetched": script_fetched,
+                            "targetVersion": target,
+                            "activeVersion": active_version,
+                            "upToDate": up_to_date,
+                        }),
+                    ));
+                }
                 return Err((404, "no such endpoint".into()));
-            };
-            if token.is_empty() || token.contains('/') {
+            }
+
+            if rest.is_empty() {
                 return Err((404, "no such endpoint".into()));
+            }
+            if method != "GET" {
+                return Err((405, format!("{method} is not allowed here")));
             }
             let valid = {
                 let gate = ctx
                     .install_gate
                     .lock()
                     .map_err(|_| (500u16, "state poisoned".to_string()))?;
-                gate.verify(token, crate::now())
+                gate.verify(rest, crate::now())
             };
             if !valid {
                 return Err((404, "no such endpoint".into()));
             }
-            match method {
-                "GET" => Ok(Response::Script {
-                    status: 200,
-                    body: script::BUNDLED_SCRIPT.as_bytes(),
-                    head_only: false,
-                }),
-                "HEAD" => Ok(Response::Script {
-                    status: 200,
-                    body: script::BUNDLED_SCRIPT.as_bytes(),
-                    head_only: true,
-                }),
-                _ => Err((405, format!("{method} is not allowed here"))),
-            }
+            Ok(Response::Html(
+                200,
+                script::render_install_page(rest, script::bundled_script_version()),
+            ))
         }
 
         // ---- known path, wrong method ----
@@ -1140,6 +1216,37 @@ mod tests {
             "concurrent request stalled behind idle socket: {:?}",
             start.elapsed()
         );
+
+        b.stop();
+    }
+
+    #[test]
+    fn install_landing_page_and_status_track_script_fetch() {
+        let (mut b, _, _) = start_test_bridge();
+        let page_url = b.issue_script_install_page_url().unwrap();
+        let page_path = page_url.strip_prefix(&format!("http://127.0.0.1:{}", b.port())).unwrap();
+        let status_path = format!("{page_path}/status");
+        let script_path = format!("{page_path}/{}", script::SCRIPT_FILENAME);
+
+        let (s_html, body_html) = raw(b.port(), &format!("GET {page_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+        assert_eq!(s_html, 200);
+        assert!(body_html.contains(&script_path));
+
+        let (s1, b1) = get(b.port(), &status_path, None);
+        assert_eq!(s1, 200);
+        let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+        assert_eq!(v1["scriptFetched"], false);
+
+        let (s_js, _) = get(b.port(), &script_path, None);
+        assert_eq!(s_js, 200);
+
+        let (s2, b2) = get(b.port(), &status_path, None);
+        assert_eq!(s2, 200);
+        let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        assert_eq!(v2["scriptFetched"], true);
+
+        let (s_bad, _) = get(b.port(), "/install/wrong/status", None);
+        assert_eq!(s_bad, 404);
 
         b.stop();
     }

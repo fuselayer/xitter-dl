@@ -39,6 +39,23 @@ impl Library {
         Ok(Self { conn, path: Some(path) })
     }
 
+    /// Lightweight read-only connection for IPC reads, search, and media lookups.
+    ///
+    /// Skips WAL setup, migrations, and full-table backfills so feed queries,
+    /// search typing, and thumbnail loads never pay startup write overhead.
+    pub fn open_reader(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&path, flags)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        Ok(Self { conn, path: Some(path) })
+    }
+
     /// An ephemeral in-memory library, for tests and for `xdl import --dry-run`.
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;

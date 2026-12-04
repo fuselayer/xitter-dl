@@ -71,6 +71,10 @@ enum Line {
         op: Option<String>,
         #[serde(default)]
         existing_only: bool,
+        #[serde(default)]
+        embed_ids: Vec<String>,
+        #[serde(default)]
+        parent_post_id: Option<String>,
         raw: Value,
     },
     /// A single tweet, e.g. from continuous capture.
@@ -166,6 +170,8 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                 captured_at,
                 op,
                 existing_only,
+                embed_ids,
+                parent_post_id,
                 raw,
             }) => {
                 recognised += 1;
@@ -179,7 +185,17 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                 // import path, not the live-capture path, so the stored
                 // envelope being a re-serialization is acceptable.
                 let body = serde_json::to_string(&raw)?;
-                let res = if existing_only {
+                let res = if !embed_ids.is_empty() {
+                    write::store_embedded_tweets(
+                        conn,
+                        &body,
+                        op.as_deref().or(Some("TweetResultsByRestIds")),
+                        &embed_ids,
+                        parent_post_id.as_deref(),
+                        SOURCE_CAPTURE,
+                        at,
+                    )
+                } else if existing_only {
                     write::store_enrichment_payload(
                         conn,
                         &body,

@@ -163,6 +163,8 @@ export interface ArticleBlock {
   mediaBlob: MediaBlob | null;
   caption: string | null;
   embedUrl: string | null;
+  embedTweetId: string | null;
+  embedTweet: Tweet | null;
   language: string | null;
 }
 

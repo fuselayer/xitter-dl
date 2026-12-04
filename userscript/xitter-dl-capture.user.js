@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.9
+// @version      0.4.10
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -64,7 +64,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.9',
+    scriptVersion: '0.4.10',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -72,8 +72,9 @@
     // every 2-4 weeks, and a matcher built on them breaks every time.
     opPattern: /^(Bookmarks|BookmarkSearch|BookmarkFolderTimeline|BookmarkFoldersSlice)$/,
     // Detail/article operations captured passively ONLY when they carry a full
-    // X Article body (`content_state.blocks` or `plain_text`).
-    articleOpPattern: /^(TweetDetail|TweetResultByRestId|.*Article.*)$/,
+    // X Article body (`content_state.blocks` or `plain_text`) OR tweets
+    // referenced as embeds inside an article captured in this session.
+    articleOpPattern: /^(TweetDetail|TweetResultByRestId|TweetResultsByRestIds|.*Article.*)$/,
 
     portFirst: 8737,
     portLast: 8757,
@@ -635,6 +636,77 @@
     return found;
   }
 
+  const articleEmbedParents = new Map();
+
+  function recordArticleEmbeds(parsed) {
+    const walk = (node, depth, postId) => {
+      if (depth > 24 || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1, postId);
+        return;
+      }
+      const isTweet = !!(
+        node.legacy ||
+        node.__typename === 'Tweet' ||
+        node.__typename === 'TweetWithVisibilityResults'
+      );
+      const nextId =
+        (isTweet && (node.rest_id || (node.legacy && node.legacy.id_str))) || postId;
+      const art = node.article && node.article.article_results && node.article.article_results.result;
+      const cs = (art && art.content_state) || node.content_state;
+      const em = cs && cs.entityMap;
+      if (em && typeof em === 'object') {
+        const entries = Array.isArray(em) ? em : Object.keys(em).map((k) => ({ key: k, value: em[k] }));
+        for (let i = 0; i < entries.length; i++) {
+          const val = entries[i] && entries[i].value ? entries[i].value : entries[i];
+          if (val && val.type === 'TWEET' && val.data) {
+            const tid = val.data.tweetId || val.data.tweet_id;
+            if (tid) {
+              articleEmbedParents.set(String(tid), nextId ? String(nextId) : '');
+              if (articleEmbedParents.size > 500) {
+                const oldest = articleEmbedParents.keys().next().value;
+                if (oldest !== undefined) articleEmbedParents.delete(oldest);
+              }
+            }
+          }
+        }
+      }
+      for (const k in node) walk(node[k], depth + 1, nextId);
+    };
+    try {
+      walk(parsed, 0, null);
+    } catch (_) {}
+  }
+
+  function findMatchedEmbeds(parsed) {
+    const ids = [];
+    const seenIds = new Set();
+    let parentPostId = null;
+    if (articleEmbedParents.size === 0) return { ids, parentPostId };
+
+    const walk = (node, depth) => {
+      if (depth > 24 || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+      const id = node.rest_id || (node.legacy && node.legacy.id_str);
+      if (id && (node.legacy || node.__typename === 'Tweet' || node.__typename === 'TweetWithVisibilityResults')) {
+        const sid = String(id);
+        if (articleEmbedParents.has(sid) && !seenIds.has(sid)) {
+          seenIds.add(sid);
+          ids.push(sid);
+          if (!parentPostId) parentPostId = articleEmbedParents.get(sid) || null;
+        }
+      }
+      for (const k in node) walk(node[k], depth + 1);
+    };
+    try {
+      walk(parsed, 0);
+    } catch (_) {}
+    return { ids, parentPostId };
+  }
+
   function onBody(url, text, via) {
     try {
       if (typeof text !== 'string' || text.length === 0) return;
@@ -654,7 +726,33 @@
 
       const op = operationName(url) || 'Bookmarks';
       if (CFG.articleOpPattern.test(op) && !CFG.opPattern.test(op)) {
-        if (!hasArticleBody(parsed)) return;
+        if (hasArticleBody(parsed)) {
+          recordArticleEmbeds(parsed);
+          const hash = bodyHash(text);
+          if (queue.firstSight(hash)) {
+            queue.push(
+              JSON.stringify({
+                v: CFG.wireVersion,
+                kind: 'page',
+                captured_at: Math.floor(Date.now() / 1000),
+                op: op,
+                via: via,
+                existing_only: true,
+                raw: parsed,
+              })
+            );
+            session.pages++;
+            session.posts++;
+            render();
+            log.info('captured full article enrichment', op);
+          }
+          sendMedia(parsed, { onlyArticles: true });
+          scheduleFlush();
+          return;
+        }
+
+        const matched = findMatchedEmbeds(parsed);
+        if (matched.ids.length === 0) return;
 
         const hash = bodyHash(text);
         if (queue.firstSight(hash)) {
@@ -665,16 +763,20 @@
               captured_at: Math.floor(Date.now() / 1000),
               op: op,
               via: via,
-              existing_only: true,
+              embed_ids: matched.ids,
+              parent_post_id: matched.parentPostId || undefined,
               raw: parsed,
             })
           );
           session.pages++;
-          session.posts++;
+          session.posts += matched.ids.length;
           render();
-          log.info('captured full article enrichment', op);
+          log.info('captured article embeds', op, matched.ids.length);
         }
-        sendMedia(parsed, { onlyArticles: true });
+        sendMedia(parsed, {
+          allowPostIds: new Set(matched.ids),
+          reportPostId: matched.parentPostId || null,
+        });
         scheduleFlush();
         return;
       }
@@ -775,6 +877,8 @@
    */
   function collectMedia(parsed, opts) {
     const onlyArticles = !!(opts && opts.onlyArticles);
+    const allowPostIds = (opts && opts.allowPostIds) || null;
+    const reportPostId = (opts && opts.reportPostId) || null;
     const out = [];
     const seen = new Set();
 
@@ -784,67 +888,73 @@
       out.push(Object.assign({ postId: postId ? String(postId) : null, url: String(url) }, extra || {}));
     };
 
-    const walk = (node, depth, currentPostId) => {
+    const walk = (node, depth, currentPostId, inAllowed) => {
       if (depth > 24 || node === null || typeof node !== 'object') return;
       if (Array.isArray(node)) {
-        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1, currentPostId);
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1, currentPostId, inAllowed);
         return;
       }
 
       const legacy = node.legacy;
-      const postId = node.rest_id || (legacy && legacy.id_str) || currentPostId || null;
-
-      if (!onlyArticles && legacy && typeof legacy === 'object') {
-        let list = legacy.extended_entities && legacy.extended_entities.media;
-        if (!Array.isArray(list) || list.length === 0) {
-          list = legacy.entities && legacy.entities.media;
+      const ownId = node.rest_id || (legacy && legacy.id_str) || null;
+      const postId = ownId || currentPostId || null;
+      let allowed = inAllowed;
+      if (allowPostIds) {
+        if (ownId && (legacy || node.__typename === 'Tweet' || node.__typename === 'TweetWithVisibilityResults')) {
+          allowed = allowPostIds.has(String(ownId));
         }
-        if (Array.isArray(list) && postId) {
-          for (let i = 0; i < list.length; i++) {
-            const m = list[i];
-            const url = m && (m.media_url_https || m.media_url);
-            pushUrl(postId, url);
+      }
+
+      if (allowed) {
+        const targetId = reportPostId || postId;
+        if (!onlyArticles && legacy && typeof legacy === 'object') {
+          let list = legacy.extended_entities && legacy.extended_entities.media;
+          if (!Array.isArray(list) || list.length === 0) {
+            list = legacy.entities && legacy.entities.media;
+          }
+          if (Array.isArray(list) && postId) {
+            for (let i = 0; i < list.length; i++) {
+              const m = list[i];
+              const url = m && (m.media_url_https || m.media_url);
+              pushUrl(targetId, url);
+            }
+          }
+        }
+
+        const art = node.article && node.article.article_results && node.article.article_results.result;
+        const artObj = art || (node.cover_media || node.media_entities ? node : null);
+        if (artObj && typeof artObj === 'object') {
+          const cover =
+            (artObj.cover_media && artObj.cover_media.media_info && artObj.cover_media.media_info.original_img_url) ||
+            (artObj.cover_media && artObj.cover_media.media_url_https);
+          pushUrl(targetId, cover);
+          if (Array.isArray(artObj.media_entities)) {
+            for (let i = 0; i < artObj.media_entities.length; i++) {
+              const me = artObj.media_entities[i];
+              const murl =
+                (me && me.media_info && me.media_info.original_img_url) ||
+                (me && me.media_url_https);
+              pushUrl(targetId, murl);
+            }
+          }
+        }
+
+        if (!onlyArticles) {
+          const avatar =
+            (node.avatar && node.avatar.image_url) ||
+            (legacy && legacy.profile_image_url_https);
+          if (avatar && !seen.has(avatar)) {
+            seen.add(avatar);
+            out.push({ postId: reportPostId || null, url: String(avatar), avatar: true });
           }
         }
       }
 
-      const art = node.article && node.article.article_results && node.article.article_results.result;
-      const artObj = art || (node.cover_media || node.media_entities ? node : null);
-      if (artObj && typeof artObj === 'object') {
-        const cover =
-          (artObj.cover_media && artObj.cover_media.media_info && artObj.cover_media.media_info.original_img_url) ||
-          (artObj.cover_media && artObj.cover_media.media_url_https);
-        pushUrl(postId, cover);
-        if (Array.isArray(artObj.media_entities)) {
-          for (let i = 0; i < artObj.media_entities.length; i++) {
-            const me = artObj.media_entities[i];
-            const murl =
-              (me && me.media_info && me.media_info.original_img_url) ||
-              (me && me.media_url_https);
-            pushUrl(postId, murl);
-          }
-        }
-      }
-
-      // Profile pictures. One per account is enough: the URL is stable, so the
-      // second post by the same author is a duplicate and costs nothing.
-      // `avatar.image_url` is what the parser prefers, so it is preferred here
-      // too — storing a blob under the fallback URL would never be found.
-      if (!onlyArticles) {
-        const avatar =
-          (node.avatar && node.avatar.image_url) ||
-          (legacy && legacy.profile_image_url_https);
-        if (avatar && !seen.has(avatar)) {
-          seen.add(avatar);
-          out.push({ postId: null, url: String(avatar), avatar: true });
-        }
-      }
-
-      for (const k in node) walk(node[k], depth + 1, postId);
+      for (const k in node) walk(node[k], depth + 1, postId, allowed);
     };
 
     try {
-      walk(parsed, 0, null);
+      walk(parsed, 0, null, !allowPostIds);
     } catch (_) {
       /* a shape we did not expect is never a reason to fail a capture */
     }

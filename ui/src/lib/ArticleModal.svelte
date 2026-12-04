@@ -11,7 +11,9 @@
   import Verified from './Verified.svelte';
   import Thumb from './Thumb.svelte';
   import Icon from './Icon.svelte';
-  import { formatDetailTimestamp } from './format';
+  import TweetText from './TweetText.svelte';
+  import TweetMedia from './TweetMedia.svelte';
+  import { formatCount, formatDetailTimestamp, formatShortTimestamp } from './format';
 
   interface Props {
     tweet: Tweet;
@@ -233,6 +235,92 @@
                     <figcaption>{node.block.caption}</figcaption>
                   {/if}
                 </figure>
+              {:else if node.block.kind === 'embed' && node.block.embedTweet}
+                {@const et = node.block.embedTweet}
+                {@const etUrl = `https://x.com/${et.author.handle}/status/${et.id}`}
+                <div class="embed-tweet">
+                  <header class="et-head">
+                    <div class="author">
+                      <Avatar
+                        name={et.author.name}
+                        handle={et.author.handle}
+                        size={28}
+                        blob={et.author.avatarBlob}
+                        shape={et.author.avatarShape}
+                      />
+                      <span class="name">{et.author.name}</span>
+                      <Verified verified={et.author.verified} blue={et.author.blueVerified} size={14} />
+                      <span class="et-handle">@{et.author.handle}</span>
+                      {#if et.createdAt}
+                        <span class="dot-sep"></span>
+                        <span class="et-handle">{formatShortTimestamp(et.createdAt)}</span>
+                      {/if}
+                    </div>
+                    <button
+                      type="button"
+                      class="et-ext"
+                      onclick={() => onOpenLink?.(etUrl)}
+                      title="Open tweet on X"
+                      aria-label="Open embedded tweet on X"
+                    >
+                      <Icon name="externalLink" size={14} />
+                    </button>
+                  </header>
+                  <TweetText
+                    text={et.text}
+                    entities={et.entities}
+                    hasMedia={et.media.length > 0}
+                    hasArticle={!!et.article}
+                    size="timeline"
+                    clamp={0}
+                    {onOpenLink}
+                  />
+                  {#if et.media.length > 0}
+                    <TweetMedia media={et.media} tweetUrl={etUrl} {onOpenMedia} />
+                  {/if}
+                  {#if et.quoted}
+                    {@const q = et.quoted}
+                    {@const qUrl = `https://x.com/${q.author.handle}/status/${q.id}`}
+                    <div class="et-quoted">
+                      <div class="author">
+                        <Avatar
+                          name={q.author.name}
+                          handle={q.author.handle}
+                          size={18}
+                          blob={q.author.avatarBlob}
+                          shape={q.author.avatarShape}
+                        />
+                        <span class="name">{q.author.name}</span>
+                        <Verified verified={q.author.verified} blue={q.author.blueVerified} size={13} />
+                        <span class="et-handle">@{q.author.handle}</span>
+                        {#if q.createdAt}
+                          <span class="dot-sep"></span>
+                          <span class="et-handle">{formatShortTimestamp(q.createdAt)}</span>
+                        {/if}
+                      </div>
+                      <TweetText
+                        text={q.text}
+                        entities={q.entities}
+                        hasMedia={q.media.length > 0}
+                        hasArticle={!!q.article}
+                        size="timeline"
+                        clamp={0}
+                        {onOpenLink}
+                      />
+                      {#if q.media.length > 0}
+                        <TweetMedia media={q.media} tweetUrl={qUrl} {onOpenMedia} />
+                      {/if}
+                    </div>
+                  {/if}
+                  <div class="et-stats">
+                    <span><Icon name="reply" size={13} /> {formatCount(et.metrics.replies)}</span>
+                    <span><Icon name="repost" size={13} /> {formatCount(et.metrics.reposts)}</span>
+                    <span><Icon name="like" size={13} /> {formatCount(et.metrics.likes)}</span>
+                    {#if et.metrics.views != null}
+                      <span><Icon name="views" size={13} /> {formatCount(et.metrics.views)}</span>
+                    {/if}
+                  </div>
+                </div>
               {:else if node.block.kind === 'embed' && node.block.embedUrl}
                 <button
                   type="button"
@@ -240,7 +328,8 @@
                   onclick={() => onOpenLink?.(node.block.embedUrl!)}
                 >
                   <Icon name="externalLink" size={14} />
-                  <span>{node.block.embedUrl}</span>
+                  <span class="embed-url">{node.block.embedUrl}</span>
+                  <span class="embed-note">Open on X</span>
                 </button>
               {:else if node.block.text.trim()}
                 <p>{@render spanList(node.block.spans, node.block.text)}</p>
@@ -589,10 +678,11 @@
   }
 
   .embed {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 8px;
-    margin: 8px 0 16px;
+    width: 100%;
+    margin: 8px 0 14px;
     padding: 10px 14px;
     border-radius: 12px;
     border: 1px solid var(--border);
@@ -600,13 +690,100 @@
     color: var(--accent);
     font-size: 13px;
     cursor: pointer;
-    max-width: 100%;
+    text-align: left;
+  }
+
+  .embed-url {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .embed-note {
+    font-size: 11px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
   }
 
   .embed:hover {
     background: var(--bg-hover);
+  }
+
+  .embed-tweet {
+    margin: 14px 0 18px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .et-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .et-head .author,
+  .et-quoted .author {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: 13px;
+  }
+
+  .et-handle {
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .et-ext {
+    border: 0;
+    background: none;
+    color: var(--text-secondary);
+    padding: 4px;
+    border-radius: 9999px;
+    display: inline-flex;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .et-ext:hover {
+    color: var(--accent);
+    background: var(--bg-hover);
+  }
+
+  .et-quoted {
+    margin-top: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .et-stats {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .et-stats span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .prose a {

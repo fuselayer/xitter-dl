@@ -81,6 +81,9 @@ pub struct AppState {
     classifying: Arc<AtomicBool>,
     /// Set by `classify_cancel`; checked between waves.
     cancel: Arc<AtomicBool>,
+    /// Set when the user clicks Install/Update userscript so the app brings
+    /// itself back into focus once the new script checks in.
+    pending_script_focus: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -118,6 +121,7 @@ impl AppState {
             settings_path,
             classifying: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            pending_script_focus: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -135,7 +139,7 @@ impl AppState {
 
     /// A fresh connection for a read.
     fn reader(&self) -> Result<Library, String> {
-        Library::open(&self.db_path).map_err(err)
+        Library::open_reader(&self.db_path).map_err(err)
     }
 
     fn port(&self) -> u16 {
@@ -961,8 +965,9 @@ fn script_install_open(state: State<'_, AppState>) -> Result<(), String> {
         let Some(bridge) = slot.as_ref() else {
             return Err("capture receiver is not running".into());
         };
-        bridge.issue_script_install_url().map_err(err)?
+        bridge.issue_script_install_page_url().map_err(err)?
     };
+    state.pending_script_focus.store(true, Ordering::Relaxed);
     open_external(url)
 }
 
@@ -992,7 +997,21 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
     let pairing_path = state.pairing_path().to_path_buf();
     let last_capture = Arc::clone(&state.last_capture_at);
     let last_version = Arc::clone(&state.last_script_version);
+    let pending_focus = Arc::clone(&state.pending_script_focus);
     let notify: Notify = Arc::new(move |event: BridgeEvent| {
+        let focus_if_updated = |version: &str| {
+            let bundled = xdl_core::bridge::script::bundled_script_version();
+            if !bundled.is_empty()
+                && !xdl_core::bridge::script::version_is_older(version, bundled)
+                && pending_focus.swap(false, Ordering::Relaxed)
+            {
+                use tauri::Manager;
+                if let Some(w) = emitter.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }
+        };
         // A successful exchange changes the persisted state, and the bridge is
         // where that happens, so the write belongs here.
         match &event {
@@ -1018,6 +1037,7 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
                             persist_pairing(&pairing_path, &p);
                         }
                     }
+                    focus_if_updated(v);
                 }
             }
             BridgeEvent::PairRequested { .. } => {}
@@ -1034,6 +1054,7 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
                             persist_pairing(&pairing_path, &p);
                         }
                     }
+                    focus_if_updated(v);
                 }
             }
             BridgeEvent::Rejected { .. } => {}
