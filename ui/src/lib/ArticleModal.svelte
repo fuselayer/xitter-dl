@@ -325,7 +325,8 @@
     position: fixed;
     inset: 0;
     z-index: 50;
-    background: var(--backdrop);
+    background: var(--overlay);
+    backdrop-filter: blur(4px);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -350,7 +351,7 @@
     gap: 12px;
     padding: 12px 16px;
     border-bottom: 1px solid var(--border);
-    background: var(--bg-header);
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
     backdrop-filter: blur(12px);
   }
 

@@ -235,7 +235,7 @@ fn hydrate_quoted_articles(conn: &Connection, posts: &mut [PostView]) -> Result<
     let mut enriched = HashMap::new();
     for chunk in ids.chunks(400) {
         let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT id, raw_tweet FROM posts WHERE id IN ({placeholders}) AND raw_tweet LIKE '%content_state%'");
+        let sql = format!("SELECT id, raw_tweet FROM posts WHERE id IN ({placeholders}) AND (raw_tweet LIKE '%content_state%' OR raw_tweet LIKE '%plain_text%')");
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
         while let Some(row) = rows.next()? {

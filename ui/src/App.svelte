@@ -405,7 +405,7 @@
   let patchTimer: ReturnType<typeof setTimeout> | undefined;
 
   function queuePatch(ids: string[]) {
-    if (!ids.length || hits) return;
+    if (!ids.length) return;
     for (const id of ids) pendingIds.add(id);
     clearTimeout(patchTimer);
     patchTimer = setTimeout(async () => {
@@ -415,11 +415,15 @@
         const views = await api.postsByIds(batch);
         if (!views.length) return;
         const byId = new Map(views.map((v) => [v.id, v]));
-        // Patch only what is on screen. A batch about a post further down the
-        // bookmarks list is not a reason to reload the window: the list it
-        // would reload is the same list, and reloading it on every batch was
-        // the stutter this whole path exists to remove.
+        // Patch only what is on screen (feed, search results, folder cache,
+        // and any open article modal) without resetting scroll position.
         posts = posts.map((p) => byId.get(p.id) ?? p);
+        if (hits) {
+          hits = hits.map((h) => ({ ...h, post: byId.get(h.post.id) ?? h.post }));
+        }
+        for (const snap of folderCache.values()) {
+          snap.posts = snap.posts.map((p) => byId.get(p.id) ?? p);
+        }
         if (readingArticle) {
           const updated = byId.get(readingArticle.post.id);
           if (updated) {
