@@ -74,19 +74,19 @@ pub fn ensure_unsorted(conn: &Connection) -> Result<()> {
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Category>> {
-    let mut counts = std::collections::HashMap::new();
+    let mut posts_in: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT pc.category_id, COUNT(*)
+            "SELECT pc.category_id, pc.post_id
                FROM post_categories pc
-               JOIN bookmarks b ON b.post_id = pc.post_id
-              GROUP BY pc.category_id",
+               JOIN bookmarks b ON b.post_id = pc.post_id",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let n: i64 = row.get(1)?;
-            counts.insert(id, n);
+            let cat_id: String = row.get(0)?;
+            let post_id: String = row.get(1)?;
+            posts_in.entry(cat_id).or_default().push(post_id);
         }
     }
 
@@ -101,7 +101,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Category>> {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             out.push(Category {
-                own: counts.get(&id).copied().unwrap_or(0),
+                own: posts_in.get(&id).map(|v| v.len() as i64).unwrap_or(0),
                 id,
                 parent_id: row.get(1)?,
                 label: row.get(2)?,
@@ -112,35 +112,32 @@ pub fn list(conn: &Connection) -> Result<Vec<Category>> {
         }
     }
 
-    // Roll up: every folder's own count is added to each ancestor. Done here
-    // rather than in SQL because a recursive join per node would be a query per
-    // folder, and the tree is small enough that one pass over it is free.
+    // Roll up distinct bookmarked post ids to every ancestor so tagging a post in
+    // two sibling subfolders does not double-count it in their parent.
     if !out.is_empty() {
         let parent_of: std::collections::HashMap<&str, Option<&str>> = out
             .iter()
             .map(|c| (c.id.as_str(), c.parent_id.as_deref()))
             .collect();
-        let mut totals: std::collections::HashMap<String, i64> = out
-            .iter()
-            .map(|c| (c.id.clone(), c.own))
-            .collect();
-        for c in &out {
-            if c.own == 0 {
-                continue;
-            }
-            let mut cursor = c.parent_id.as_deref();
+        let mut totals: std::collections::HashMap<String, std::collections::HashSet<&str>> =
+            std::collections::HashMap::new();
+        for (cat_id, pids) in &posts_in {
+            let mut cursor: Option<&str> = Some(cat_id.as_str());
             let mut guard = 0;
-            while let Some(parent) = cursor {
+            while let Some(current) = cursor {
                 guard += 1;
                 if guard > 64 {
                     break; // a cycle that predates the guard; do not spin
                 }
-                *totals.entry(parent.to_string()).or_default() += c.own;
-                cursor = parent_of.get(parent).copied().flatten();
+                let set = totals.entry(current.to_string()).or_default();
+                for pid in pids {
+                    set.insert(pid.as_str());
+                }
+                cursor = parent_of.get(current).copied().flatten();
             }
         }
         for c in &mut out {
-            c.total = totals.get(&c.id).copied().unwrap_or(c.own);
+            c.total = totals.get(&c.id).map(|s| s.len() as i64).unwrap_or(0);
         }
     }
 
@@ -349,33 +346,35 @@ pub fn delete(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// File a post in a folder, replacing whatever it said before.
+/// Add a folder assignment to a post (used by tests and simple callers).
 pub fn assign(conn: &Connection, post_id: &str, category_id: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO post_categories (post_id, category_id, classified_at)
          VALUES (?1, ?2, ?3)
-         ON CONFLICT(post_id) DO UPDATE SET
-           category_id = excluded.category_id,
+         ON CONFLICT(post_id, category_id) DO UPDATE SET
            classified_at = excluded.classified_at",
         params![post_id, category_id, crate::now()],
     )?;
     Ok(())
 }
 
-/// File a post with the evidence that produced the verdict.
-///
-/// Separate from [`assign`] because a classifier's answer is not a bare
-/// assignment: the confidence, the model and the folder set it was answered
-/// under are what make a re-run possible and a wrong filing explicable.
-/// Remove every verdict, leaving the folders untouched.
-///
-/// The run's own candidate query treats a missing verdict as "not yet filed", so
-/// this is the same thing as starting from scratch — without rebuilding the
-/// tree someone spent time describing.
+/// Remove every verdict (classifier and manual), leaving the folders untouched.
 pub fn clear_all(conn: &Connection) -> Result<usize> {
     Ok(conn.execute("DELETE FROM post_categories", [])?)
 }
 
+/// Remove only classifier-generated filings, preserving the user's manual tags.
+pub fn clear_classifier(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM post_categories WHERE IFNULL(source, 'classifier') <> 'manual'",
+        [],
+    )?)
+}
+
+/// File a post with the evidence that produced the classifier verdict.
+///
+/// Never modifies a post that already has any manual tag, and replaces prior
+/// classifier verdicts for the post so stale model/taxonomy rows do not stick.
 pub fn file(
     conn: &Connection,
     post_id: &str,
@@ -385,33 +384,56 @@ pub fn file(
     model: &str,
     taxonomy_hash: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO post_categories
-             (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'classifier')
-         ON CONFLICT(post_id) DO UPDATE SET
-           category_id   = excluded.category_id,
-           confidence    = excluded.confidence,
-           score         = excluded.score,
-           model         = excluded.model,
-           taxonomy_hash = excluded.taxonomy_hash,
-           classified_at = excluded.classified_at,
-           source        = 'classifier'
-         -- The user's own filing is never overwritten by a run. Runs already
-         -- skip manual rows when choosing candidates; this is the second lock,
-         -- so no future caller can defeat the first one by accident.
-         WHERE post_categories.source <> 'manual'",
-        params![post_id, category_id, confidence, score, model, taxonomy_hash, crate::now()],
-    )?;
+    let apply = |c: &Connection| -> Result<()> {
+        let has_manual: bool = c.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM post_categories
+                  WHERE post_id = ?1 AND IFNULL(source, 'classifier') = 'manual'
+             )",
+            params![post_id],
+            |r| r.get(0),
+        )?;
+        if has_manual {
+            return Ok(());
+        }
+        c.execute(
+            "DELETE FROM post_categories
+              WHERE post_id = ?1 AND IFNULL(source, 'classifier') <> 'manual'",
+            params![post_id],
+        )?;
+        c.execute(
+            "INSERT INTO post_categories
+                 (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'classifier')
+             ON CONFLICT(post_id, category_id) DO UPDATE SET
+               confidence    = excluded.confidence,
+               score         = excluded.score,
+               model         = excluded.model,
+               taxonomy_hash = excluded.taxonomy_hash,
+               classified_at = excluded.classified_at,
+               source        = 'classifier'",
+            params![post_id, category_id, confidence, score, model, taxonomy_hash, crate::now()],
+        )?;
+        Ok(())
+    };
+
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        apply(&tx)?;
+        tx.commit()?;
+    } else {
+        apply(conn)?;
+    }
     Ok(())
 }
 
-/// File a post by hand.
+/// File a post into a folder by hand, adding it alongside any other folders.
 ///
 /// The verdict carries no confidence, score, model or taxonomy hash on
 /// purpose: those describe a model's reasoning, and this row is a decision.
 /// What earns it is `source = 'manual'`, which every classifier selection
-/// query treats as settled.
+/// query treats as settled. If filed into any real folder, any stale automatic
+/// `unsorted` row is cleared.
 pub fn file_manual(conn: &Connection, post_id: &str, category_id: &str) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)",
@@ -421,24 +443,50 @@ pub fn file_manual(conn: &Connection, post_id: &str, category_id: &str) -> Resul
     if !exists {
         return Err(Error::invalid("that folder no longer exists"));
     }
-    conn.execute(
-        "INSERT INTO post_categories
-             (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
-         VALUES (?1, ?2, NULL, NULL, 'manual', NULL, ?3, 'manual')
-         ON CONFLICT(post_id) DO UPDATE SET
-           category_id   = excluded.category_id,
-           confidence    = NULL,
-           score         = NULL,
-           model         = 'manual',
-           taxonomy_hash = NULL,
-           classified_at = excluded.classified_at,
-           source        = 'manual'",
-        params![post_id, category_id, crate::now()],
-    )?;
+    let apply = |c: &Connection| -> Result<()> {
+        if category_id != UNSORTED_ID {
+            c.execute(
+                "DELETE FROM post_categories
+                  WHERE post_id = ?1 AND category_id = ?2 AND IFNULL(source, 'classifier') <> 'manual'",
+                params![post_id, UNSORTED_ID],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO post_categories
+                 (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
+             VALUES (?1, ?2, NULL, NULL, 'manual', NULL, ?3, 'manual')
+             ON CONFLICT(post_id, category_id) DO UPDATE SET
+               confidence    = NULL,
+               score         = NULL,
+               model         = 'manual',
+               taxonomy_hash = NULL,
+               classified_at = excluded.classified_at,
+               source        = 'manual'",
+            params![post_id, category_id, crate::now()],
+        )?;
+        Ok(())
+    };
+
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        apply(&tx)?;
+        tx.commit()?;
+    } else {
+        apply(conn)?;
+    }
     Ok(())
 }
 
-/// Remove a post's filing, manual or machine, so the next run asks again.
+/// Remove a post from one specific folder. Returns whether a row was deleted.
+pub fn unfile_from(conn: &Connection, post_id: &str, category_id: &str) -> Result<bool> {
+    let removed = conn.execute(
+        "DELETE FROM post_categories WHERE post_id = ?1 AND category_id = ?2",
+        params![post_id, category_id],
+    )?;
+    Ok(removed > 0)
+}
+
+/// Remove all folder assignments for a post, manual or machine, so the next run asks again.
 pub fn unfile(conn: &Connection, post_id: &str) -> Result<bool> {
     let removed = conn.execute("DELETE FROM post_categories WHERE post_id = ?1", params![post_id])?;
     Ok(removed > 0)
@@ -653,5 +701,67 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM posts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(posts, 1);
+    }
+
+    #[test]
+    fn a_post_can_live_in_multiple_folders_and_parent_deduplicates_counts() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source) VALUES ('p1', 'hi', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO bookmarks (post_id, observed_at) VALUES ('p1', 0)", [])
+            .unwrap();
+        ensure_unsorted(&conn).unwrap();
+        let tech = create(&conn, None, "Tech", "").unwrap();
+        let ai = create(&conn, Some(&tech.id), "AI", "").unwrap();
+        let rust = create(&conn, Some(&tech.id), "Rust", "").unwrap();
+
+        // Simulate classifier filing into Unsorted first, then user filing into AI + Rust.
+        file(&conn, "p1", UNSORTED_ID, Some(0.4), None, "jev-x", "h").unwrap();
+        file_manual(&conn, "p1", &ai.id).unwrap();
+        file_manual(&conn, "p1", &rust.id).unwrap();
+
+        let folders = list(&conn).unwrap();
+        assert_eq!(folders.iter().find(|c| c.id == UNSORTED_ID).unwrap().own, 0);
+        assert_eq!(folders.iter().find(|c| c.id == ai.id).unwrap().own, 1);
+        assert_eq!(folders.iter().find(|c| c.id == rust.id).unwrap().own, 1);
+        // Parent holds p1 via two subfolders, counted once as 1 distinct bookmark.
+        let p = folders.iter().find(|c| c.id == tech.id).unwrap();
+        assert_eq!(p.own, 0);
+        assert_eq!(p.total, 1);
+
+        // Removing one keeps the other.
+        assert!(unfile_from(&conn, "p1", &ai.id).unwrap());
+        let folders = list(&conn).unwrap();
+        assert_eq!(folders.iter().find(|c| c.id == ai.id).unwrap().own, 0);
+        assert_eq!(folders.iter().find(|c| c.id == rust.id).unwrap().own, 1);
+        assert_eq!(folders.iter().find(|c| c.id == tech.id).unwrap().total, 1);
+    }
+
+    #[test]
+    fn clear_classifier_keeps_manual_filings() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source)
+             VALUES ('p1', 'manual', 0, 'capture'), ('p2', 'ai', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        let c1 = create(&conn, None, "AI", "").unwrap();
+        file_manual(&conn, "p1", &c1.id).unwrap();
+        file(&conn, "p2", &c1.id, Some(0.9), None, "jev-x", "h").unwrap();
+
+        let removed = clear_classifier(&conn).unwrap();
+        assert_eq!(removed, 1);
+        let left: Vec<String> = {
+            let mut s = conn.prepare("SELECT post_id FROM post_categories").unwrap();
+            s.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(left, vec!["p1"]);
     }
 }

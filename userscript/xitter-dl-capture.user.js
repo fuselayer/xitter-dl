@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.6
+// @version      0.4.7
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -64,7 +64,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.6',
+    scriptVersion: '0.4.7',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -1280,6 +1280,122 @@
     return j;
   }
 
+  let statusCheckInFlight = null;
+
+  async function checkBridgeStatus() {
+    const secret = store.get('secret', null);
+    if (!secret) return false;
+    if (statusCheckInFlight) return statusCheckInFlight;
+    statusCheckInFlight = (async () => {
+      try {
+        const port = await findPort();
+        if (!port) {
+          setStatus('app-not-running');
+          return false;
+        }
+        const r = await gmRequest({
+          method: 'GET',
+          url: 'http://127.0.0.1:' + port + '/v1/status',
+          headers: {
+            Authorization: 'Bearer ' + secret,
+            'X-Xdl-Version': CFG.scriptVersion,
+          },
+          timeout: 3000,
+        });
+        if (r.status === 200) {
+          let j = {};
+          try {
+            j = JSON.parse(r.responseText);
+          } catch (_) {}
+          if (typeof j.bundledScriptVersion === 'string' && j.bundledScriptVersion.trim()) {
+            appScriptVersion = j.bundledScriptVersion.trim();
+          }
+          setStatus('ok');
+          return true;
+        }
+        if (r.status === 401) {
+          store.set('secret', null);
+          setStatus('needs-pairing');
+          render();
+          return false;
+        }
+        return false;
+      } catch (_) {
+        setStatus('app-not-running');
+        return false;
+      } finally {
+        statusCheckInFlight = null;
+      }
+    })();
+    return statusCheckInFlight;
+  }
+
+  let oneClickCancel = null;
+
+  async function requestOneClickPair(onState) {
+    if (oneClickCancel) oneClickCancel();
+    let cancelled = false;
+    oneClickCancel = () => {
+      cancelled = true;
+    };
+
+    const port = await findPort();
+    if (!port) throw new Error('The xitter-dl app is not running.');
+
+    onState('Asking the xitter-dl app\u2026');
+    const req = await gmRequest({
+      method: 'POST',
+      url: 'http://127.0.0.1:' + port + '/v1/pair/request',
+      data: JSON.stringify({ label: 'userscript ' + CFG.scriptVersion }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    let j = {};
+    try {
+      j = JSON.parse(req.responseText);
+    } catch (_) {}
+
+    if (req.status === 404 || req.status === 405) {
+      throw new Error('This app build needs the 8-character code below.');
+    }
+    if (req.status !== 200 || !j.requestId) {
+      throw new Error(j.error || 'Could not start pairing.');
+    }
+
+    onState('Click Approve in the xitter-dl window\u2026');
+    const deadline = Date.now() + (j.expiresIn || 120) * 1000;
+    while (!cancelled && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1000));
+      if (cancelled) return;
+      const poll = await gmRequest({
+        method: 'POST',
+        url: 'http://127.0.0.1:' + port + '/v1/pair/poll',
+        data: JSON.stringify({ requestId: j.requestId }),
+        headers: { 'Content-Type': 'application/json' },
+      });
+      let p = {};
+      try {
+        p = JSON.parse(poll.responseText);
+      } catch (_) {}
+
+      if (poll.status === 200 && p.status === 'approved' && p.secret) {
+        store.set('secret', p.secret);
+        if (p.port) store.set('port', p.port);
+        setStatus('ok');
+        render();
+        flush();
+        return;
+      }
+      if (poll.status === 200 && p.status === 'denied') {
+        throw new Error('Connection was denied in xitter-dl.');
+      }
+      if (poll.status === 404) {
+        throw new Error('Connection request expired \u2014 try again.');
+      }
+    }
+    if (!cancelled) throw new Error('Timed out waiting for approval in xitter-dl.');
+  }
+
   // ── the pill ───────────────────────────────────────────────────────────────
   //
   // Small, bottom-right, and inert unless clicked. Styled in a shadow root so
@@ -1463,6 +1579,29 @@
     }
 
     if (!paired) {
+      const msg = W.document.createElement('div');
+
+      const connectBtn = W.document.createElement('button');
+      connectBtn.textContent = 'Connect to xitter-dl';
+      connectBtn.type = 'button';
+      connectBtn.style.cssText = 'width:100%;margin-bottom:8px;';
+      connectBtn.addEventListener('click', async () => {
+        connectBtn.disabled = true;
+        msg.className = '';
+        try {
+          await requestOneClickPair((text) => {
+            msg.textContent = text;
+          });
+          refreshPairingHint();
+        } catch (e) {
+          msg.className = 'err';
+          msg.textContent = e.message || String(e);
+        } finally {
+          connectBtn.disabled = false;
+        }
+      });
+      panelEl.appendChild(connectBtn);
+
       const row = W.document.createElement('div');
       row.className = 'row';
       const input = W.document.createElement('input');
@@ -1476,9 +1615,12 @@
       // form here today, and this is what keeps that from mattering if one ever
       // ends up in an ancestor.
       button.type = 'button';
-      const msg = W.document.createElement('div');
 
       const submit = async () => {
+        if (oneClickCancel) {
+          oneClickCancel();
+          oneClickCancel = null;
+        }
         button.disabled = true;
         msg.className = '';
         msg.textContent = 'Checking\u2026';
@@ -1684,6 +1826,23 @@
       setInterval(() => {
         if (queue.size() > 0) flush();
       }, 20000);
+
+      // Re-verify live connection with the desktop app so launch state and
+      // version updates surface immediately without waiting for a scroll batch.
+      setInterval(() => {
+        if (routeIsActive() && store.get('secret', null)) void checkBridgeStatus();
+      }, 60000);
+      try {
+        W.document.addEventListener('visibilitychange', () => {
+          if (
+            W.document.visibilityState === 'visible' &&
+            routeIsActive() &&
+            store.get('secret', null)
+          ) {
+            void checkBridgeStatus();
+          }
+        });
+      } catch (_) {}
     } catch (e) {
       loudly('boot failed', e);
     }
@@ -1709,7 +1868,9 @@
         setStatus('error', { error: 'firefox: cannot patch fetch safely' });
       } else if (wanted) {
         installHooks();
-        setStatus(store.get('secret', null) ? 'app-not-running' : 'needs-pairing');
+        const hasSecret = !!store.get('secret', null);
+        setStatus(hasSecret ? 'app-not-running' : 'needs-pairing');
+        if (hasSecret) void checkBridgeStatus();
       } else {
         log.info('hooks off by choice');
         setStatus('hooks-off');

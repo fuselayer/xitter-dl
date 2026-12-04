@@ -64,6 +64,7 @@ fn row_to_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<PostView>> {
         removed_at: row.get(4)?,
         source: row.get(5)?,
         filed: None,
+        filings: Vec::new(),
     }))
 }
 
@@ -167,7 +168,7 @@ pub fn attach_filed(conn: &Connection, posts: &mut [PostView]) -> Result<()> {
     }
 
     let ids: Vec<String> = posts.iter().map(|p| p.tweet.id.clone()).collect();
-    let mut filed: HashMap<String, Filed> = HashMap::new();
+    let mut filed: HashMap<String, Vec<Filed>> = HashMap::new();
     for chunk in ids.chunks(400) {
         let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
         let sql = format!(
@@ -179,19 +180,22 @@ pub fn attach_filed(conn: &Connection, posts: &mut [PostView]) -> Result<()> {
             let post_id: String = row.get(0)?;
             let category_id: String = row.get(1)?;
             let source: Option<String> = row.get(2)?;
-            filed.insert(
-                post_id,
-                Filed {
-                    path: path_of(&tree, &category_id),
-                    manual: source.as_deref() == Some("manual"),
-                    category_id,
-                },
-            );
+            if !tree.contains_key(&category_id) {
+                continue;
+            }
+            filed.entry(post_id).or_default().push(Filed {
+                path: path_of(&tree, &category_id),
+                manual: source.as_deref() == Some("manual"),
+                category_id,
+            });
         }
     }
 
     for post in posts.iter_mut() {
-        post.filed = filed.remove(&post.tweet.id);
+        let mut list = filed.remove(&post.tweet.id).unwrap_or_default();
+        list.sort_by(|a, b| b.manual.cmp(&a.manual).then_with(|| a.path.cmp(&b.path)));
+        post.filed = list.first().cloned();
+        post.filings = list;
     }
     Ok(())
 }
@@ -257,6 +261,39 @@ pub fn blob_mime(conn: &Connection, hash: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+/// Sentinel category filter meaning "bookmarks not filed into any folder".
+pub const UNFILED_FILTER: &str = "__unfiled__";
+
+/// Ordering for bookmark timeline queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortOrder {
+    #[default]
+    BookmarkOrder,
+    NewestPosted,
+    OldestPosted,
+    MostLiked,
+    MostViewed,
+    RecentlyFiled,
+}
+
+impl SortOrder {
+    fn order_by_sql(self) -> &'static str {
+        match self {
+            SortOrder::BookmarkOrder => {
+                "CAST(b.sort_index AS INTEGER) DESC NULLS LAST, p.created_at DESC"
+            }
+            SortOrder::NewestPosted => "p.created_at DESC NULLS LAST, p.id DESC",
+            SortOrder::OldestPosted => "p.created_at ASC NULLS LAST, p.id ASC",
+            SortOrder::MostLiked => "p.like_count DESC, p.created_at DESC",
+            SortOrder::MostViewed => "p.view_count DESC NULLS LAST, p.like_count DESC",
+            SortOrder::RecentlyFiled => {
+                "(SELECT MAX(pc.classified_at) FROM post_categories pc WHERE pc.post_id = p.id) DESC NULLS LAST, p.created_at DESC"
+            }
+        }
+    }
+}
+
 /// The library, newest bookmark first.
 ///
 /// Ordering is by `sort_index` — the bookmark ordering key X itself assigns —
@@ -270,23 +307,45 @@ pub fn list_bookmarks(conn: &Connection, limit: usize, offset: usize) -> Result<
 }
 
 /// Bookmarks filed in `category` or in any folder below it, newest first.
-///
-/// The descendant walk is a recursive CTE so selecting a folder shows what is
-/// inside its subfolders too — a folder that hides its children's posts would
-/// be a filter, not a folder.
 pub fn list_bookmarks_in(
     conn: &Connection,
     category: Option<&str>,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<PostView>> {
+    list_bookmarks_sorted(conn, category, SortOrder::BookmarkOrder, limit, offset)
+}
+
+/// Bookmarks in all, unfiled, or a folder subtree, ordered by `sort`.
+///
+/// The descendant walk is a recursive CTE so selecting a folder shows what is
+/// inside its subfolders too — a folder that hides its children's posts would
+/// be a filter, not a folder. `EXISTS` avoids duplicating a post filed into
+/// multiple folders inside the same subtree.
+pub fn list_bookmarks_sorted(
+    conn: &Connection,
+    category: Option<&str>,
+    sort: SortOrder,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<PostView>> {
+    let order = sort.order_by_sql();
     let sql = match category {
         None => format!(
             "SELECT {POST_COLUMNS}
                FROM bookmarks b
                JOIN posts p ON p.id = b.post_id
-              ORDER BY CAST(b.sort_index AS INTEGER) DESC NULLS LAST,
-                       p.created_at DESC
+              ORDER BY {order}
+              LIMIT ?1 OFFSET ?2"
+        ),
+        Some(UNFILED_FILTER) => format!(
+            "SELECT {POST_COLUMNS}
+               FROM bookmarks b
+               JOIN posts p ON p.id = b.post_id
+              WHERE NOT EXISTS (
+                        SELECT 1 FROM post_categories pc WHERE pc.post_id = b.post_id
+                    )
+              ORDER BY {order}
               LIMIT ?1 OFFSET ?2"
         ),
         Some(_) => format!(
@@ -298,16 +357,18 @@ pub fn list_bookmarks_in(
              SELECT {POST_COLUMNS}
                FROM bookmarks b
                JOIN posts p ON p.id = b.post_id
-               JOIN post_categories pc ON pc.post_id = b.post_id
-              WHERE pc.category_id IN (SELECT id FROM under)
-              ORDER BY CAST(b.sort_index AS INTEGER) DESC NULLS LAST,
-                       p.created_at DESC
+              WHERE EXISTS (
+                        SELECT 1 FROM post_categories pc
+                         WHERE pc.post_id = b.post_id
+                           AND pc.category_id IN (SELECT id FROM under)
+                    )
+              ORDER BY {order}
               LIMIT ?1 OFFSET ?2"
         ),
     };
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = match category {
-        None => stmt.query(params![limit as i64, offset as i64])?,
+        None | Some(UNFILED_FILTER) => stmt.query(params![limit as i64, offset as i64])?,
         Some(id) => stmt.query(params![limit as i64, offset as i64, id])?,
     };
 
@@ -336,6 +397,8 @@ pub struct LibraryStats {
     pub payloads: i64,
     /// Posts flagged as no longer present in a later capture.
     pub removed: i64,
+    /// Bookmarks not filed into any folder yet.
+    pub unfiled: i64,
 }
 
 pub fn stats(conn: &Connection) -> Result<LibraryStats> {
@@ -347,6 +410,9 @@ pub fn stats(conn: &Connection) -> Result<LibraryStats> {
         media: one("SELECT count(*) FROM media")?,
         payloads: one("SELECT count(*) FROM capture_payloads")?,
         removed: one("SELECT count(*) FROM posts WHERE removed_at IS NOT NULL")?,
+        unfiled: one(
+            "SELECT count(*) FROM bookmarks b WHERE NOT EXISTS (SELECT 1 FROM post_categories pc WHERE pc.post_id = b.post_id)",
+        )?,
     })
 }
 
@@ -482,5 +548,42 @@ mod tests {
         assert_eq!(s.authors, 1);
         assert_eq!(s.payloads, 1);
         assert_eq!(s.removed, 0);
+        assert_eq!(s.unfiled, 2);
+    }
+
+    #[test]
+    fn unfiled_filter_multi_folder_dedup_and_sort_orders_work() {
+        let l = seeded();
+        let conn = l.conn();
+        conn.execute("UPDATE posts SET like_count = 10, view_count = 50, created_at = 200 WHERE id = '1'", []).unwrap();
+        conn.execute("UPDATE posts SET like_count = 99, view_count = 200, created_at = 300 WHERE id = '2'", []).unwrap();
+
+        let root = crate::categories::create(conn, None, "Tech", "").unwrap();
+        let c1 = crate::categories::create(conn, Some(&root.id), "AI", "").unwrap();
+        let c2 = crate::categories::create(conn, Some(&root.id), "Rust", "").unwrap();
+
+        crate::categories::file_manual(conn, "1", &c1.id).unwrap();
+        crate::categories::file_manual(conn, "1", &c2.id).unwrap();
+
+        // Stats reflect 1 unfiled remaining.
+        assert_eq!(stats(conn).unwrap().unfiled, 1);
+
+        // Unfiled view returns only post 2.
+        let unfiled = list_bookmarks_sorted(conn, Some(UNFILED_FILTER), SortOrder::BookmarkOrder, 10, 0).unwrap();
+        assert_eq!(unfiled.len(), 1);
+        assert_eq!(unfiled[0].tweet.id, "2");
+
+        // Parent folder lists post 1 once even though filed in two children, and exposes both filings.
+        let in_root = list_bookmarks_sorted(conn, Some(&root.id), SortOrder::BookmarkOrder, 10, 0).unwrap();
+        assert_eq!(in_root.len(), 1);
+        assert_eq!(in_root[0].filings.len(), 2);
+
+        // Sort by MostLiked / NewestPosted puts post 2 ahead of post 1.
+        let by_likes = list_bookmarks_sorted(conn, None, SortOrder::MostLiked, 10, 0).unwrap();
+        assert_eq!(by_likes[0].tweet.id, "2");
+        let by_newest = list_bookmarks_sorted(conn, None, SortOrder::NewestPosted, 10, 0).unwrap();
+        assert_eq!(by_newest[0].tweet.id, "2");
+        let by_oldest = list_bookmarks_sorted(conn, None, SortOrder::OldestPosted, 10, 0).unwrap();
+        assert_eq!(by_oldest[0].tweet.id, "1");
     }
 }

@@ -32,7 +32,9 @@ pub mod pairing;
 pub mod script;
 pub mod server;
 
-pub use pairing::{format_code, Pairing, CODE_TTL_SECS, LOCKOUT_SECS, MAX_ATTEMPTS};
+pub use pairing::{
+    format_code, Pairing, PendingPairView, PollOutcome, CODE_TTL_SECS, LOCKOUT_SECS, MAX_ATTEMPTS,
+};
 pub use script::{
     bundled_script_version, version_is_older, BUNDLED_SCRIPT, INSTALL_TOKEN_TTL_SECS,
     SCRIPT_FILENAME,

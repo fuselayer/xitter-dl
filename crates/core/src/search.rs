@@ -91,15 +91,33 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Search
     search_with(conn, query, limit, SNIPPET_OPEN, SNIPPET_CLOSE)
 }
 
+/// Search bookmarks, optionally restricted to `category` (a folder subtree or
+/// `UNFILED_FILTER`).
+pub fn search_in(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    search_with_in(conn, query, category, limit, SNIPPET_OPEN, SNIPPET_CLOSE)
+}
+
 /// As [`search`], with control over match highlighting delimiters.
-///
-/// Delimiters are parameters rather than hardcoded because the frontend needs
-/// to render highlights as DOM nodes, and passing `\u{1}`/`\u{2}` sentinels
-/// is safer than passing HTML tags — there is then no way for tweet text to
-/// inject markup.
 pub fn search_with(
     conn: &Connection,
     query: &str,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Result<Vec<SearchHit>> {
+    search_with_in(conn, query, None, limit, open, close)
+}
+
+/// Search bookmarks with folder scope and custom highlight delimiters.
+pub fn search_with_in(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
     limit: usize,
     open: &str,
     close: &str,
@@ -114,10 +132,10 @@ pub fn search_with(
 
     // A retriever that errors is skipped, not fatal. A malformed query for one
     // tokenizer must never make the search box return nothing at all.
-    if let Ok(r) = run_retriever(conn, "posts_fts_uni", &match_expr, open, close) {
+    if let Ok(r) = run_retriever(conn, "posts_fts_uni", category, &match_expr, open, close) {
         rankings.push(("unicode61", r.0, r.1));
     }
-    if let Ok(r) = run_retriever(conn, "posts_fts_sub", &match_expr, open, close) {
+    if let Ok(r) = run_retriever(conn, "posts_fts_sub", category, &match_expr, open, close) {
         rankings.push(("trigram", r.0, r.1));
     }
 
@@ -162,28 +180,68 @@ pub fn search_with(
     load_hits(conn, ordered)
 }
 
-/// Run one FTS retriever, returning ranked post IDs and per-ID snippets.
+/// Run one FTS retriever over bookmarked posts, returning ranked post IDs and snippets.
 fn run_retriever(
     conn: &Connection,
     table: &str,
+    category: Option<&str>,
     match_expr: &str,
     open: &str,
     close: &str,
 ) -> Result<(Vec<String>, HashMap<String, String>)> {
-    // Table name is interpolated because SQLite cannot bind an identifier.
-    // It is never user input — only the two literal names above are passed.
-    let sql = format!(
-        "SELECT d.post_id,
-                snippet({table}, -1, ?2, ?3, '…', 14) AS snip
-           FROM {table}
-           JOIN search_docs d ON d.rowid = {table}.rowid
-          WHERE {table} MATCH ?1
-          ORDER BY bm25({table})
-          LIMIT {CANDIDATES_PER_RETRIEVER}"
-    );
+    let sql = match category {
+        None => format!(
+            "SELECT d.post_id,
+                    snippet({table}, -1, ?2, ?3, '…', 14) AS snip
+               FROM {table}
+               JOIN search_docs d ON d.rowid = {table}.rowid
+               JOIN bookmarks b ON b.post_id = d.post_id
+              WHERE {table} MATCH ?1
+              ORDER BY bm25({table})
+              LIMIT {CANDIDATES_PER_RETRIEVER}"
+        ),
+        Some(crate::db::read::UNFILED_FILTER) => format!(
+            "SELECT d.post_id,
+                    snippet({table}, -1, ?2, ?3, '…', 14) AS snip
+               FROM {table}
+               JOIN search_docs d ON d.rowid = {table}.rowid
+               JOIN bookmarks b ON b.post_id = d.post_id
+              WHERE {table} MATCH ?1
+                AND NOT EXISTS (
+                        SELECT 1 FROM post_categories pc WHERE pc.post_id = b.post_id
+                    )
+              ORDER BY bm25({table})
+              LIMIT {CANDIDATES_PER_RETRIEVER}"
+        ),
+        Some(_) => format!(
+            "WITH RECURSIVE under(id) AS (
+                 SELECT ?4
+                 UNION ALL
+                 SELECT c.id FROM categories c JOIN under u ON c.parent_id = u.id
+             )
+             SELECT d.post_id,
+                    snippet({table}, -1, ?2, ?3, '…', 14) AS snip
+               FROM {table}
+               JOIN search_docs d ON d.rowid = {table}.rowid
+               JOIN bookmarks b ON b.post_id = d.post_id
+              WHERE {table} MATCH ?1
+                AND EXISTS (
+                        SELECT 1 FROM post_categories pc
+                         WHERE pc.post_id = b.post_id
+                           AND pc.category_id IN (SELECT id FROM under)
+                    )
+              ORDER BY bm25({table})
+              LIMIT {CANDIDATES_PER_RETRIEVER}"
+        ),
+    };
 
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params![match_expr, open, close])?;
+    let mut rows = match category {
+        None | Some(crate::db::read::UNFILED_FILTER) => {
+            stmt.query(params![match_expr, open, close])?
+        }
+        Some(id) => stmt.query(params![match_expr, open, close, id])?,
+    };
 
     let mut ids = Vec::new();
     let mut snippets = HashMap::new();
@@ -237,6 +295,7 @@ fn load_hits(
             removed_at: row.get(4)?,
             source: row.get(5)?,
             filed: None,
+            filings: Vec::new(),
         });
         meta.push((score, matched, snippet));
     }
@@ -502,5 +561,32 @@ mod tests {
         assert_eq!(fts_query("").as_deref(), None);
         // Embedded quotes cannot escape the phrase.
         assert_eq!(fts_query("a\"b").as_deref(), Some("\"a b\"*"));
+    }
+
+    #[test]
+    fn search_excludes_unbookmarked_posts_and_respects_category_scope() {
+        let l = library();
+        let conn = l.conn();
+        let detail = serde_json::json!({
+            "data": { "tweetResult": { "result": tweet("999", "quoted", "Not Bookmarked", "unbookmarked archive post") } }
+        })
+        .to_string();
+        store_payload(conn, &detail, Some("TweetDetail"), SOURCE_IMPORT, 1000).unwrap();
+
+        // "archive" only matches bookmarked post 1, not TweetDetail post 999.
+        assert_eq!(ids(&search_in(conn, "archive", None, 10).unwrap()), vec!["1"]);
+
+        let ai = crate::categories::create(conn, None, "AI", "").unwrap();
+        crate::categories::file_manual(conn, "1", &ai.id).unwrap();
+
+        // Folder filter finds post 1 inside AI, and unfiled filter excludes it.
+        assert_eq!(ids(&search_in(conn, "archive", Some(&ai.id), 10).unwrap()), vec!["1"]);
+        assert!(search_in(conn, "archive", Some(crate::db::read::UNFILED_FILTER), 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ids(&search_in(conn, "compilers", Some(crate::db::read::UNFILED_FILTER), 10).unwrap()),
+            vec!["2"]
+        );
     }
 }

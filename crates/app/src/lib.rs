@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
-use xdl_core::bridge::{Bridge, BridgeEvent, BridgeOptions, Ingest, Notify, Pairing};
+use xdl_core::bridge::{Bridge, BridgeEvent, BridgeOptions, Ingest, Notify, Pairing, PendingPairView};
 use xdl_core::categories::{self, Category};
 use xdl_core::db::{read, write, Library};
 use xdl_core::inference::{
@@ -211,9 +211,17 @@ fn list_bookmarks(
     limit: usize,
     offset: usize,
     category: Option<String>,
+    sort: Option<read::SortOrder>,
 ) -> Result<Vec<PostView>, String> {
     let lib = state.reader()?;
-    read::list_bookmarks_in(lib.conn(), category.as_deref(), limit, offset).map_err(err)
+    read::list_bookmarks_sorted(
+        lib.conn(),
+        category.as_deref(),
+        sort.unwrap_or_default(),
+        limit,
+        offset,
+    )
+    .map_err(err)
 }
 
 // ── categories ───────────────────────────────────────────────────────────────
@@ -302,6 +310,20 @@ fn file_post(
 fn unfile_post(state: State<'_, AppState>, post_id: String) -> Result<PostView, String> {
     let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::unfile(lib.conn(), &post_id).map_err(err)?;
+    read::get_post(lib.conn(), &post_id)
+        .map_err(err)?
+        .ok_or_else(|| "that post is no longer in the library".to_string())
+}
+
+/// Remove a post from one folder, leaving any other tags intact.
+#[tauri::command]
+fn unfile_post_from(
+    state: State<'_, AppState>,
+    post_id: String,
+    category_id: String,
+) -> Result<PostView, String> {
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
+    categories::unfile_from(lib.conn(), &post_id, &category_id).map_err(err)?;
     read::get_post(lib.conn(), &post_id)
         .map_err(err)?
         .ok_or_else(|| "that post is no longer in the library".to_string())
@@ -581,7 +603,7 @@ fn classify_cancel(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(state.classifying.load(Ordering::SeqCst))
 }
 
-/// Throw away every verdict. The folders stay; the filings go.
+/// Throw away classifier verdicts while preserving the user's manual tags.
 #[tauri::command]
 fn classify_reset(state: State<'_, AppState>) -> Result<InferenceView, String> {
     if state.classifying.load(Ordering::SeqCst) {
@@ -592,7 +614,7 @@ fn classify_reset(state: State<'_, AppState>) -> Result<InferenceView, String> {
             .writer
             .lock()
             .map_err(|_| "library busy".to_string())?;
-        categories::clear_all(lib.conn_mut()).map_err(err)?;
+        categories::clear_classifier(lib.conn_mut()).map_err(err)?;
     }
     inference_view(&state)
 }
@@ -628,11 +650,16 @@ fn posts_by_ids(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<Post
 }
 
 #[tauri::command]
-fn search(state: State<'_, AppState>, query: String, limit: usize) -> Result<Vec<SearchHit>, String> {
+fn search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: usize,
+    category: Option<String>,
+) -> Result<Vec<SearchHit>, String> {
     let lib = state.reader()?;
     // The library default uses U+0001/U+0002 delimiters so the frontend builds
     // DOM nodes instead of parsing HTML — see `xdl_core::search::SNIPPET_OPEN`.
-    xdl_core::search::search(lib.conn(), &query, limit).map_err(err)
+    xdl_core::search::search_in(lib.conn(), &query, category.as_deref(), limit).map_err(err)
 }
 
 #[tauri::command]
@@ -809,12 +836,15 @@ pub struct PairingInfo {
     bundled_script_version: String,
     /// True when the active browser reported an older script than bundled.
     script_update_available: bool,
+    /// Active one-click approval request awaiting confirmation inside this window.
+    pending_pair: Option<PendingPairView>,
 }
 
 fn snapshot(state: &AppState) -> Result<PairingInfo, String> {
     let now = xdl_core::now();
     let p = state.pairing.lock().map_err(|_| "pairing lock poisoned")?;
     let code = p.current_code(now).map(str::to_string);
+    let pending_pair = p.pending_request(now);
     let port = state.port();
     let script_version = state
         .last_script_version
@@ -841,6 +871,7 @@ fn snapshot(state: &AppState) -> Result<PairingInfo, String> {
         script_version,
         bundled_script_version: bundled.to_string(),
         script_update_available,
+        pending_pair,
     })
 }
 
@@ -887,6 +918,29 @@ fn pairing_revoke(state: State<'_, AppState>) -> Result<PairingInfo, String> {
         let mut p = state.pairing.lock().map_err(|_| "pairing lock poisoned")?;
         p.revoke().map_err(err)?;
         persist_pairing(state.pairing_path(), &p);
+    }
+    snapshot(&state)
+}
+
+/// Approve an active one-click browser pairing request from the window.
+#[tauri::command]
+fn pairing_approve(state: State<'_, AppState>, request_id: String) -> Result<PairingInfo, String> {
+    let now = xdl_core::now();
+    {
+        let mut p = state.pairing.lock().map_err(|_| "pairing lock poisoned")?;
+        p.approve_request(&request_id, now).map_err(err)?;
+        persist_pairing(state.pairing_path(), &p);
+    }
+    snapshot(&state)
+}
+
+/// Deny an active one-click browser pairing request from the window.
+#[tauri::command]
+fn pairing_deny(state: State<'_, AppState>, request_id: String) -> Result<PairingInfo, String> {
+    let now = xdl_core::now();
+    {
+        let mut p = state.pairing.lock().map_err(|_| "pairing lock poisoned")?;
+        p.deny_request(&request_id, now).map_err(err)?;
     }
     snapshot(&state)
 }
@@ -938,10 +992,20 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
         // where that happens, so the write belongs here.
         match &event {
             BridgeEvent::Paired { .. } => {
+                last_capture.store(xdl_core::now(), Ordering::Relaxed);
                 if let Ok(p) = pairing.lock() {
                     persist_pairing(&pairing_path, &p);
                 }
             }
+            BridgeEvent::Seen { script_version, at } => {
+                last_capture.store(*at, Ordering::Relaxed);
+                if let Some(v) = script_version {
+                    if let Ok(mut slot) = last_version.lock() {
+                        *slot = Some(v.clone());
+                    }
+                }
+            }
+            BridgeEvent::PairRequested { .. } => {}
             // The only evidence that a browser is on the other end right now.
             // Pairing alone is history; this is presence.
             BridgeEvent::Captured(report) => {
@@ -1061,6 +1125,7 @@ pub fn run() {
             category_delete,
             file_post,
             unfile_post,
+            unfile_post_from,
             inference_config,
             inference_key_status,
             inference_save,
@@ -1082,6 +1147,8 @@ pub fn run() {
             pairing_show,
             pairing_hide,
             pairing_revoke,
+            pairing_approve,
+            pairing_deny,
             script_install_open,
         ])
         .run(tauri::generate_context!())

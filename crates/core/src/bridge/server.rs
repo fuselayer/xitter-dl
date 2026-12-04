@@ -46,7 +46,7 @@ use crate::error::{Error, Result};
 use crate::import::ImportSummary;
 
 use super::http::{self, ReadError, Request};
-use super::pairing::Pairing;
+use super::pairing::{Pairing, PollOutcome, CODE_TTL_SECS};
 use super::script::{self, ScriptInstallGate};
 
 /// Default port. High, unregistered, and memorable enough to recognise.
@@ -131,6 +131,12 @@ impl CaptureReport {
 pub enum BridgeEvent {
     /// A script exchanged a pairing code successfully.
     Paired { label: Option<String>, at: i64 },
+    /// An already-paired script checked `/v1/status`. Keeps presence & version live.
+    #[serde(rename_all = "camelCase")]
+    Seen { script_version: Option<String>, at: i64 },
+    /// A browser requested one-click approval inside the window.
+    #[serde(rename_all = "camelCase")]
+    PairRequested { id: String, label: Option<String>, at: i64 },
     /// A batch was ingested.
     Captured(CaptureReport),
     /// A request was refused. Surfaced because a wrong secret is something the
@@ -391,6 +397,77 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
             ))
         }
 
+        // ---- one-click browser pairing request / poll ----
+        ("POST", "/v1/pair/request") => {
+            let body: serde_json::Value = req
+                .text()
+                .and_then(|t| if t.trim().is_empty() { None } else { serde_json::from_str(t).ok() })
+                .unwrap_or_else(|| serde_json::json!({}));
+            let label = body
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().take(120).collect::<String>());
+            let now = crate::now();
+            let view = {
+                let mut p = ctx.pairing.lock().map_err(|_| (500u16, "state poisoned".into()))?;
+                p.request_pair(label, now).map_err(|e| (500u16, e.to_string()))?
+            };
+            (ctx.notify)(BridgeEvent::PairRequested {
+                id: view.id.clone(),
+                label: view.label.clone(),
+                at: now,
+            });
+            Ok(Response::Json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "v": 1,
+                    "requestId": view.id,
+                    "expiresIn": CODE_TTL_SECS,
+                }),
+            ))
+        }
+
+        ("POST", "/v1/pair/poll") => {
+            let body: serde_json::Value = serde_json::from_str(req.text().unwrap_or(""))
+                .map_err(|_| (400u16, "expected a JSON body".to_string()))?;
+            let request_id = body
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (400u16, "missing \"requestId\"".to_string()))?;
+
+            let now = crate::now();
+            let (outcome, label) = {
+                let mut p = ctx.pairing.lock().map_err(|_| (500u16, "state poisoned".into()))?;
+                let label = p.paired_label.clone();
+                (p.poll_request(request_id, now), label)
+            };
+            match outcome {
+                PollOutcome::Pending => Ok(Response::Json(
+                    200,
+                    serde_json::json!({ "ok": true, "v": 1, "status": "pending" }),
+                )),
+                PollOutcome::Approved(secret) => {
+                    (ctx.notify)(BridgeEvent::Paired { label, at: now });
+                    Ok(Response::Json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "v": 1,
+                            "status": "approved",
+                            "secret": secret,
+                            "port": ctx.port,
+                        }),
+                    ))
+                }
+                PollOutcome::Denied => Ok(Response::Json(
+                    200,
+                    serde_json::json!({ "ok": true, "v": 1, "status": "denied" }),
+                )),
+                PollOutcome::NotFound => Err((404, "unknown or expired pairing request".into())),
+            }
+        }
+
         // ---- authenticated: is this secret still good? ----
         ("GET", "/v1/status") => {
             authenticate(req, ctx)?;
@@ -399,6 +476,11 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
                 .lock()
                 .map(|p| p.is_paired())
                 .unwrap_or(false);
+            let script_version = req.header("x-xdl-version").map(str::to_owned);
+            (ctx.notify)(BridgeEvent::Seen {
+                script_version,
+                at: crate::now(),
+            });
             Ok(Response::Json(
                 200,
                 serde_json::json!({
@@ -475,7 +557,12 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
         }
 
         // ---- known path, wrong method ----
-        (_, "/v1/hello") | (_, "/v1/pair") | (_, "/v1/status") | (_, "/v1/capture") => {
+        (_, "/v1/hello")
+        | (_, "/v1/pair")
+        | (_, "/v1/pair/request")
+        | (_, "/v1/pair/poll")
+        | (_, "/v1/status")
+        | (_, "/v1/capture") => {
             Err((405, format!("{} is not allowed here", req.method)))
         }
 
@@ -944,6 +1031,65 @@ mod tests {
         assert_eq!(s_cap, 200);
         let v_cap: serde_json::Value = serde_json::from_str(&body_cap).unwrap();
         assert_eq!(v_cap["bundledScriptVersion"], script::bundled_script_version());
+
+        b.stop();
+    }
+
+    #[test]
+    fn status_emits_seen_and_one_click_pairing_round_trips() {
+        let (mut b, pairing, events) = start_test_bridge();
+        let secret = pairing.lock().unwrap().secret().to_string();
+
+        // /v1/status with X-Xdl-Version emits Seen.
+        let (s, _) = raw(
+            b.port(),
+            &format!(
+                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\nX-Xdl-Version: 0.4.7\r\n\r\n"
+            ),
+        );
+        assert_eq!(s, 200);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            BridgeEvent::Seen { script_version: Some(v), .. } if v == "0.4.7"
+        )));
+
+        // One-click pair flow.
+        let (s_req, b_req) = post(b.port(), "/v1/pair/request", r#"{"label":"test 0.4.7"}"#, None);
+        assert_eq!(s_req, 200, "{b_req}");
+        let req_id = serde_json::from_str::<serde_json::Value>(&b_req).unwrap()["requestId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (s_p1, b_p1) = post(
+            b.port(),
+            "/v1/pair/poll",
+            &format!(r#"{{"requestId":"{req_id}"}}"#),
+            None,
+        );
+        assert_eq!(s_p1, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b_p1).unwrap()["status"], "pending");
+
+        pairing.lock().unwrap().approve_request(&req_id, crate::now()).unwrap();
+        let (s_p2, b_p2) = post(
+            b.port(),
+            "/v1/pair/poll",
+            &format!(r#"{{"requestId":"{req_id}"}}"#),
+            None,
+        );
+        assert_eq!(s_p2, 200);
+        let v_p2: serde_json::Value = serde_json::from_str(&b_p2).unwrap();
+        assert_eq!(v_p2["status"], "approved");
+        assert_eq!(v_p2["secret"], secret);
+
+        // Secret is never handed out a second time.
+        let (s_p3, _) = post(
+            b.port(),
+            "/v1/pair/poll",
+            &format!(r#"{{"requestId":"{req_id}"}}"#),
+            None,
+        );
+        assert_eq!(s_p3, 404);
 
         b.stop();
     }

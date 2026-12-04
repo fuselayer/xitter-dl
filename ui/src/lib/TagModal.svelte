@@ -1,11 +1,10 @@
 <script lang="ts">
   /**
-   * The ctrl-click tagger.
+   * The folder / tag picker.
    *
-   * One post, one folder — the same tree the classifier files into, so a
-   * manual choice lands where a run would have put it and the folder's tab
-   * count moves immediately. Typing filters; typing a name that does not
-   * exist yet offers to create it at the root.
+   * Supports multi-folder tagging: clicking or pressing Enter toggles each
+   * folder on/off while updating counts immediately; typing a name that does
+   * not exist yet creates it at the root and tags the post.
    */
   import { onMount, tick } from 'svelte';
   import type { Category, PostView } from './types';
@@ -79,12 +78,21 @@
     cursor = 0;
   });
 
-  async function choose(cat: Category) {
+  const filings = $derived(
+    post.filings?.length ? post.filings : post.filed ? [post.filed] : [],
+  );
+  const filedIds = $derived(new Set(filings.map((f) => f.categoryId)));
+
+  async function toggle(cat: Category) {
     if (busy) return;
     busy = true;
     error = null;
     try {
-      onFiled(await api.filePost(post.id, cat.id));
+      const next = filedIds.has(cat.id)
+        ? await api.unfilePostFrom(post.id, cat.id)
+        : await api.filePost(post.id, cat.id);
+      onFiled(next);
+      categories = await api.categoriesList();
     } catch (e) {
       error = String(e);
     } finally {
@@ -98,12 +106,15 @@
     busy = true;
     error = null;
     try {
-      const next = await api.categoryCreate(null, label);
-      const made = next.find(
+      const nextCats = await api.categoryCreate(null, label);
+      const made = nextCats.find(
         (c) => c.parentId === null && c.label.trim().toLowerCase() === label.toLowerCase(),
       );
       if (!made) throw new Error('the folder was not created');
-      onFiled(await api.filePost(post.id, made.id));
+      const next = await api.filePost(post.id, made.id);
+      onFiled(next);
+      query = '';
+      categories = await api.categoriesList();
     } catch (e) {
       error = String(e);
     } finally {
@@ -116,7 +127,9 @@
     busy = true;
     error = null;
     try {
-      onFiled(await api.unfilePost(post.id));
+      const next = await api.unfilePost(post.id);
+      onFiled(next);
+      categories = await api.categoriesList();
     } catch (e) {
       error = String(e);
     } finally {
@@ -142,7 +155,7 @@
     }
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (rows[cursor]) void choose(rows[cursor].cat);
+      if (rows[cursor]) void toggle(rows[cursor].cat);
       else if (canCreate) void create();
     }
   }
@@ -155,7 +168,6 @@
     }
   }
 
-  const filing = $derived(post.filed);
   const excerpt = $derived(
     post.text.replace(/\s+/g, ' ').trim().slice(0, 96) || 'this post',
   );
@@ -184,20 +196,22 @@
       onkeydown={onKey}
     />
 
-    <div class="list" role="listbox" aria-label="Folders">
+    <div class="list" role="listbox" aria-label="Folders" aria-multiselectable="true">
       {#each rows as row, i (row.cat.id)}
+        {@const checked = filedIds.has(row.cat.id)}
         <button
           type="button"
           class="option"
-          class:current={filing?.categoryId === row.cat.id}
+          class:current={checked}
           class:active={i === cursor}
           role="option"
-          aria-selected={i === cursor}
+          aria-selected={checked}
           style={`padding-left: ${10 + row.depth * 14}px`}
           onmouseenter={() => (cursor = i)}
-          onclick={() => void choose(row.cat)}
+          onclick={() => void toggle(row.cat)}
           disabled={busy}
         >
+          <span class="check" aria-hidden="true">{checked ? '✓' : ''}</span>
           <span class="label">{row.cat.label}</span>
           {#if row.parentPath}<span class="parent">{row.parentPath}</span>{/if}
           {#if row.cat.own > 0}<span class="count">{row.cat.own}</span>{/if}
@@ -220,14 +234,14 @@
           onclick={() => void create()}
           disabled={busy}
         >
-          Create “{query.trim()}”
+          Create & tag “{query.trim()}”
         </button>
       {/if}
     </div>
 
-    {#if filing}
+    {#if filings.length > 0}
       <p class="state">
-        Currently in <strong>{filing.path}</strong>{#if filing.manual} (filed by you){/if}.
+        In {filings.map((f) => f.path).join(' · ')}.
       </p>
     {/if}
 
@@ -236,14 +250,15 @@
     {/if}
 
     <footer>
-      {#if filing}
+      {#if filings.length > 0}
         <button type="button" class="clear" onclick={() => void clearFiling()} disabled={busy}>
-          Remove from folder
+          Remove all ({filings.length})
         </button>
       {:else}
         <span></span>
       {/if}
-      <span class="hint">↑↓ to move · Enter to file · Esc to close</span>
+      <span class="hint">↑↓ move · Enter toggle · Esc done</span>
+      <button type="button" class="done" onclick={onClose}>Done</button>
     </footer>
   </div>
 </div>
@@ -347,6 +362,15 @@
 
   .option.current {
     border-left-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+
+  .check {
+    width: 14px;
+    flex: none;
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 13px;
   }
 
   .option:disabled {
@@ -392,11 +416,6 @@
     color: var(--text-secondary);
   }
 
-  .state strong {
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
   .error {
     color: var(--like);
   }
@@ -427,5 +446,18 @@
     margin-left: auto;
     font-size: 11px;
     color: var(--text-secondary);
+  }
+
+  .done {
+    padding: 5px 14px;
+    border-radius: 9999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .done:hover {
+    background: var(--accent-hover);
   }
 </style>

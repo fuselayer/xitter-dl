@@ -114,18 +114,23 @@ pub struct Status {
 pub fn status(conn: &Connection, hash: &str, model: &str) -> Result<Status> {
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM bookmarks", [], |r| r.get(0))?;
     let filed: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM post_categories pc JOIN bookmarks b ON b.post_id = pc.post_id",
+        "SELECT COUNT(DISTINCT pc.post_id) FROM post_categories pc JOIN bookmarks b ON b.post_id = pc.post_id",
         [],
         |r| r.get(0),
     )?;
     let pending: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bookmarks b
            JOIN posts p ON p.id = b.post_id
-           LEFT JOIN post_categories pc ON pc.post_id = p.id
-          WHERE IFNULL(pc.source, 'classifier') <> 'manual'
-            AND (pc.post_id IS NULL
-                 OR IFNULL(pc.taxonomy_hash, '') <> ?1
-                 OR IFNULL(pc.model, '') <> ?2)",
+          WHERE NOT EXISTS (
+                    SELECT 1 FROM post_categories m
+                     WHERE m.post_id = p.id AND IFNULL(m.source, 'classifier') = 'manual'
+                )
+            AND NOT EXISTS (
+                    SELECT 1 FROM post_categories c
+                     WHERE c.post_id = p.id
+                       AND IFNULL(c.taxonomy_hash, '') = ?1
+                       AND IFNULL(c.model, '') = ?2
+                )",
         params![hash, model],
         |r| r.get(0),
     )?;
@@ -507,16 +512,21 @@ fn classify_one(
 
 fn select(conn: &Connection, force: bool, hash: &str, model: &str) -> Result<Vec<Candidate>> {
     let mut stmt = conn.prepare(
-        "SELECT p.id, p.text, q.text, pc.post_id
+        "SELECT p.id, p.text, q.text
            FROM bookmarks b
            JOIN posts p ON p.id = b.post_id
            LEFT JOIN posts q ON q.id = p.quoted_id
-           LEFT JOIN post_categories pc ON pc.post_id = p.id
-          WHERE IFNULL(pc.source, 'classifier') <> 'manual'
+          WHERE NOT EXISTS (
+                    SELECT 1 FROM post_categories m
+                     WHERE m.post_id = p.id AND IFNULL(m.source, 'classifier') = 'manual'
+                )
             AND (?1 = 1
-                 OR pc.post_id IS NULL
-                 OR IFNULL(pc.taxonomy_hash, '') <> ?2
-                 OR IFNULL(pc.model, '') <> ?3)
+                 OR NOT EXISTS (
+                        SELECT 1 FROM post_categories c
+                         WHERE c.post_id = p.id
+                           AND IFNULL(c.taxonomy_hash, '') = ?2
+                           AND IFNULL(c.model, '') = ?3
+                    ))
           ORDER BY p.created_at DESC",
     )?;
     let mut rows = stmt.query(params![if force { 1 } else { 0 }, hash, model])?;
@@ -677,5 +687,33 @@ mod tests {
         assert_eq!(s.total, 1);
         assert_eq!(s.filed, 1);
         assert_eq!(s.pending, 0);
+    }
+
+    #[test]
+    fn manual_multi_folder_post_counts_once_and_is_skipped() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::configure(&conn).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source) VALUES ('p1', 'hi', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO bookmarks (post_id, observed_at) VALUES ('p1', 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, label, criteria, created_at)
+             VALUES ('c1', 'AI', '', 0), ('c2', 'Rust', '', 0)",
+            [],
+        )
+        .unwrap();
+        crate::categories::file_manual(&conn, "p1", "c1").unwrap();
+        crate::categories::file_manual(&conn, "p1", "c2").unwrap();
+
+        let s = status(&conn, "h", "jev-x").unwrap();
+        assert_eq!(s.total, 1);
+        assert_eq!(s.filed, 1);
+        assert_eq!(s.pending, 0);
+        assert!(select(&conn, true, "h", "jev-x").unwrap().is_empty());
     }
 }

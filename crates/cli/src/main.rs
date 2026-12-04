@@ -187,6 +187,10 @@ fn cmd_bridge(db_path: &std::path::Path, _rest: &[String]) -> Result<()> {
             Some(l) => println!("paired with {l}"),
             None => println!("paired"),
         },
+        BridgeEvent::Seen { .. } => {}
+        BridgeEvent::PairRequested { label, .. } => {
+            println!("pair requested ({})", label.as_deref().unwrap_or("browser"));
+        }
         BridgeEvent::Captured(r) => {
             println!(
                 "captured: {} seen, {} new, {} updated{}",

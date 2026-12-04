@@ -38,6 +38,7 @@
   let confirmTimer: ReturnType<typeof setTimeout> | undefined;
   let installNote = $state<string | null>(null);
   let installTimer: ReturnType<typeof setTimeout> | undefined;
+  let pairActionBusy = $state(false);
 
   /** Active means bytes arrived recently, not that a secret exists. */
   const ACTIVE_WINDOW = 180;
@@ -75,8 +76,7 @@
       .catch((e) => alive && (error = String(e)));
 
     // One poll covers everything that changes without an event: the code's
-    // remaining life, the "ago" label, and a capture that landed before the
-    // event subscription finished.
+    // remaining life, the "ago" label, pending 1-click requests, and status.
     const timer = setInterval(() => {
       if (!alive) return;
       now = Math.floor(Date.now() / 1000);
@@ -95,14 +95,21 @@
       .onBridgeEvent((event) => {
         if (!alive) return;
         if (event.type === 'paired') {
-          // The code did its job; get it off the screen.
           showCode = false;
           void api
             .pairingStatus()
             .then((next) => alive && apply(next))
             .catch(() => {});
-        } else if (event.type === 'captured') {
+        } else if (event.type === 'pair_requested') {
+          void api
+            .pairingStatus()
+            .then((next) => alive && apply(next))
+            .catch(() => {});
+        } else if (event.type === 'seen' || event.type === 'captured') {
           now = Math.floor(Date.now() / 1000);
+          // A paired browser just refreshed or delivered a batch: dismiss any
+          // stale pairing code panel automatically instead of leaving it open.
+          if (showCode) void closeCode();
           const versionChanged =
             event.scriptVersion != null && event.scriptVersion !== info?.scriptVersion;
           if (info) {
@@ -214,6 +221,34 @@
       error = String(e);
     }
   }
+
+  async function approveRequest() {
+    const req = info?.pendingPair;
+    if (!req || pairActionBusy) return;
+    pairActionBusy = true;
+    error = null;
+    try {
+      apply(await api.pairingApprove(req.id));
+    } catch (e) {
+      error = String(e);
+    } finally {
+      pairActionBusy = false;
+    }
+  }
+
+  async function denyRequest() {
+    const req = info?.pendingPair;
+    if (!req || pairActionBusy) return;
+    pairActionBusy = true;
+    error = null;
+    try {
+      apply(await api.pairingDeny(req.id));
+    } catch (e) {
+      error = String(e);
+    } finally {
+      pairActionBusy = false;
+    }
+  }
 </script>
 
 <section class="conn">
@@ -246,6 +281,21 @@
         <span class="dot"></span>
         Not connected
       </p>
+    {/if}
+
+    {#if info.pendingPair}
+      <div class="pair-req">
+        <p class="req-title">Browser wants to connect</p>
+        <p class="meta">{info.pendingPair.label ?? 'x.com userscript'}</p>
+        <div class="row">
+          <button class="primary small" onclick={approveRequest} disabled={pairActionBusy}>
+            Approve
+          </button>
+          <button class="ghost small" onclick={denyRequest} disabled={pairActionBusy}>
+            Deny
+          </button>
+        </div>
+      </div>
     {/if}
 
     {#if info.scriptUpdateAvailable}
@@ -384,6 +434,33 @@
   }
   button.primary.wide {
     width: 100%;
+  }
+  button.primary.small {
+    border: 0;
+    border-radius: 9999px;
+    background: var(--accent);
+    color: #fff;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button.primary.small:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+  .pair-req {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
+  }
+  .req-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-primary);
   }
   button.ghost {
     border: 1px solid var(--border);

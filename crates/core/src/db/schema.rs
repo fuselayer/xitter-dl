@@ -23,7 +23,7 @@
 //!    rather than a duplication.
 
 /// Increment when `MIGRATIONS` gains an entry.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// Migration 1 — the full initial schema.
 const M001_INITIAL: &str = r#"
@@ -338,6 +338,35 @@ const M004_FILING_SOURCE: &str = r#"
 ALTER TABLE post_categories ADD COLUMN source TEXT NOT NULL DEFAULT 'classifier';
 "#;
 
+/// Migration 5 — allow a post to live in multiple folders / tags at once.
+///
+/// Recreates `post_categories` with `PRIMARY KEY (post_id, category_id)` while
+/// preserving every existing classification and manual filing.
+const M005_MULTI_CATEGORY_FILINGS: &str = r#"
+CREATE TABLE post_categories_new (
+  post_id       TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  category_id   TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+  confidence    REAL,
+  score         REAL,
+  model         TEXT,
+  taxonomy_hash TEXT,
+  classified_at INTEGER NOT NULL DEFAULT 0,
+  source        TEXT NOT NULL DEFAULT 'classifier',
+  PRIMARY KEY (post_id, category_id)
+);
+
+INSERT INTO post_categories_new
+  (post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source)
+SELECT post_id, category_id, confidence, score, model, taxonomy_hash, classified_at, source
+  FROM post_categories;
+
+DROP TABLE post_categories;
+ALTER TABLE post_categories_new RENAME TO post_categories;
+
+CREATE INDEX post_categories_category ON post_categories(category_id);
+CREATE INDEX post_categories_post     ON post_categories(post_id);
+"#;
+
 /// SQL batches, applied in order. Append only — never edit a shipped entry,
 /// because a database in the wild has already run it.
 pub const MIGRATIONS: &[&str] = &[
@@ -345,6 +374,7 @@ pub const MIGRATIONS: &[&str] = &[
     M002_MEDIA_BLOBS,
     M003_CATEGORIES,
     M004_FILING_SOURCE,
+    M005_MULTI_CATEGORY_FILINGS,
 ];
 
 #[cfg(test)]
@@ -373,5 +403,51 @@ mod tests {
         // Guards the easy mistake of appending a migration without bumping
         // SCHEMA_VERSION, which would leave the version pragma lying.
         assert_eq!(SCHEMA_VERSION as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn migration_v4_to_v5_preserves_filings_and_allows_multiple_folders_per_post() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::configure(&conn).unwrap();
+
+        // Apply v1..v4 manually.
+        for (i, sql) in MIGRATIONS[..4].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i32).unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source) VALUES ('p1', 'hi', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, label, criteria, created_at)
+             VALUES ('c1', 'AI', '', 0), ('c2', 'Rust', '', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO post_categories (post_id, category_id, model, classified_at, source)
+             VALUES ('p1', 'c1', 'manual', 10, 'manual')",
+            [],
+        )
+        .unwrap();
+
+        let applied = crate::db::migrate(&mut conn).unwrap();
+        assert_eq!(applied, 1);
+
+        // Existing filing survived, and adding a second folder for the same post works.
+        conn.execute(
+            "INSERT INTO post_categories (post_id, category_id, model, classified_at, source)
+             VALUES ('p1', 'c2', 'manual', 20, 'manual')",
+            [],
+        )
+        .unwrap();
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM post_categories WHERE post_id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

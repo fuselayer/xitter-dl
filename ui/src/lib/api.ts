@@ -24,6 +24,7 @@ import type {
   LibraryStats,
   PostView,
   SearchHit,
+  SortOrder,
   TestResult,
 } from './types';
 
@@ -36,8 +37,9 @@ export async function listBookmarks(
   limit = 100,
   offset = 0,
   category: string | null = null,
+  sort: SortOrder = 'bookmarkOrder',
 ): Promise<PostView[]> {
-  return invoke<PostView[]>('list_bookmarks', { limit, offset, category });
+  return invoke<PostView[]>('list_bookmarks', { limit, offset, category, sort });
 }
 
 // ── categories ──────────────────────────────────────────────────────────────
@@ -81,9 +83,14 @@ export async function filePost(postId: string, categoryId: string): Promise<Post
   return invoke<PostView>('file_post', { postId, categoryId });
 }
 
-/** Take a post out of its folder so the classifier asks again. */
+/** Remove all folders from a post so the classifier can ask again. */
 export async function unfilePost(postId: string): Promise<PostView> {
   return invoke<PostView>('unfile_post', { postId });
+}
+
+/** Remove a post from one folder, keeping any other tags intact. */
+export async function unfilePostFrom(postId: string, categoryId: string): Promise<PostView> {
+  return invoke<PostView>('unfile_post_from', { postId, categoryId });
 }
 
 export async function getPost(id: string): Promise<PostView | null> {
@@ -114,8 +121,12 @@ export async function mediaThumb(hash: string): Promise<string | null> {
   return invoke<string | null>('media_thumb', { hash });
 }
 
-export async function search(query: string, limit = 50): Promise<SearchHit[]> {
-  return invoke<SearchHit[]>('search', { query, limit });
+export async function search(
+  query: string,
+  limit = 50,
+  category: string | null = null,
+): Promise<SearchHit[]> {
+  return invoke<SearchHit[]>('search', { query, limit, category });
 }
 
 export async function stats(): Promise<LibraryStats> {
@@ -168,6 +179,12 @@ export function tweetUrl(handle: string, id: string): string {
  * never crosses the IPC boundary, so the webview cannot leak what it never
  * receives (PRD §7.4).
  */
+export interface PendingPair {
+  id: string;
+  label: string | null;
+  requestedAt: number;
+}
+
 export interface PairingInfo {
   port: number;
   /** Ready to show the user, e.g. `http://127.0.0.1:8737`. */
@@ -192,6 +209,8 @@ export interface PairingInfo {
   bundledScriptVersion: string;
   /** True when the connected userscript is older than the bundled version. */
   scriptUpdateAvailable: boolean;
+  /** Active one-click approval request waiting inside the app window. */
+  pendingPair: PendingPair | null;
 }
 
 /** What one ingested batch did. Mirrors `bridge::CaptureReport` in Rust. */
@@ -211,6 +230,8 @@ export interface CaptureReport {
 /** Mirrors `bridge::BridgeEvent`. Internally tagged on `type`. */
 export type BridgeEvent =
   | { type: 'paired'; label: string | null; at: number }
+  | { type: 'seen'; scriptVersion: string | null; at: number }
+  | { type: 'pair_requested'; id: string; label: string | null; at: number }
   | ({ type: 'captured' } & CaptureReport)
   | { type: 'rejected'; reason: string; at: number };
 
@@ -241,6 +262,14 @@ export async function pairingHide(): Promise<PairingInfo> {
  */
 export async function pairingRevoke(): Promise<PairingInfo> {
   return invoke<PairingInfo>('pairing_revoke');
+}
+
+export async function pairingApprove(requestId: string): Promise<PairingInfo> {
+  return invoke<PairingInfo>('pairing_approve', { requestId });
+}
+
+export async function pairingDeny(requestId: string): Promise<PairingInfo> {
+  return invoke<PairingInfo>('pairing_deny', { requestId });
 }
 
 /**

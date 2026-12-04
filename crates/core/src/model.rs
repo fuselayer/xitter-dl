@@ -310,8 +310,13 @@ pub struct PostView {
     /// `capture` | `file_import`
     pub source: String,
 
-    /// The folder this post was filed in, if any. `None` means unclassified.
+    /// First folder this post was filed in, if any. Kept for compatibility;
+    /// full set lives in `filings`.
     pub filed: Option<Filed>,
+
+    /// Every folder / tag this post belongs to. Empty means unfiled.
+    #[serde(default)]
+    pub filings: Vec<Filed>,
 }
 
 #[cfg(test)]

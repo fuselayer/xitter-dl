@@ -65,6 +65,38 @@ struct Code {
     issued_at: i64,
 }
 
+/// A pending one-click approval request initiated from the browser pill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPairView {
+    pub id: String,
+    pub label: Option<String>,
+    pub requested_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairRequestState {
+    Pending,
+    Approved,
+    Denied,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPair {
+    id: String,
+    label: Option<String>,
+    requested_at: i64,
+    state: PairRequestState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    Pending,
+    Approved(String),
+    Denied,
+    NotFound,
+}
+
 /// The live pairing state: one persistent secret, one rotating code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pairing {
@@ -87,6 +119,10 @@ pub struct Pairing {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     locked_until: Option<i64>,
+
+    /// Active one-click pairing request in memory; never persisted.
+    #[serde(skip)]
+    pending_pair: Option<PendingPair>,
 }
 
 impl Pairing {
@@ -99,6 +135,7 @@ impl Pairing {
             paired_at: None,
             failed_attempts: 0,
             locked_until: None,
+            pending_pair: None,
         })
     }
 
@@ -238,7 +275,93 @@ impl Pairing {
         self.paired_at = None;
         self.failed_attempts = 0;
         self.locked_until = None;
+        self.pending_pair = None;
         Ok(self.secret.clone())
+    }
+
+    /// Initiate a one-click browser pairing request that waits for user
+    /// confirmation inside the desktop window.
+    pub fn request_pair(&mut self, label: Option<String>, now: i64) -> Result<PendingPairView> {
+        let id = random_hex(SECRET_BYTES)?;
+        let pending = PendingPair {
+            id: id.clone(),
+            label: label.clone(),
+            requested_at: now,
+            state: PairRequestState::Pending,
+        };
+        self.pending_pair = Some(pending);
+        Ok(PendingPairView { id, label, requested_at: now })
+    }
+
+    /// The currently awaiting one-click pairing request, if unexpired.
+    pub fn pending_request(&self, now: i64) -> Option<PendingPairView> {
+        let req = self.pending_pair.as_ref()?;
+        if req.state != PairRequestState::Pending || now - req.requested_at >= CODE_TTL_SECS {
+            return None;
+        }
+        Some(PendingPairView {
+            id: req.id.clone(),
+            label: req.label.clone(),
+            requested_at: req.requested_at,
+        })
+    }
+
+    /// Approve the matching pending browser pairing request.
+    pub fn approve_request(&mut self, id: &str, now: i64) -> Result<()> {
+        let Some(req) = self.pending_pair.as_mut() else {
+            return Err(Error::invalid("no pending connection request"));
+        };
+        if now - req.requested_at >= CODE_TTL_SECS
+            || req.state != PairRequestState::Pending
+            || !constant_time_eq(req.id.as_bytes(), id.as_bytes())
+        {
+            return Err(Error::invalid("that connection request is no longer active"));
+        }
+        req.state = PairRequestState::Approved;
+        self.paired_label = req.label.clone();
+        self.paired_at = Some(now);
+        Ok(())
+    }
+
+    /// Deny the matching pending browser pairing request.
+    pub fn deny_request(&mut self, id: &str, now: i64) -> Result<()> {
+        let Some(req) = self.pending_pair.as_mut() else {
+            return Err(Error::invalid("no pending connection request"));
+        };
+        if now - req.requested_at >= CODE_TTL_SECS
+            || req.state != PairRequestState::Pending
+            || !constant_time_eq(req.id.as_bytes(), id.as_bytes())
+        {
+            return Err(Error::invalid("that connection request is no longer active"));
+        }
+        req.state = PairRequestState::Denied;
+        Ok(())
+    }
+
+    /// Poll a one-click pairing request. Consumes the slot once approved/denied.
+    pub fn poll_request(&mut self, id: &str, now: i64) -> PollOutcome {
+        let Some(req) = self.pending_pair.as_ref() else {
+            return PollOutcome::NotFound;
+        };
+        if !constant_time_eq(req.id.as_bytes(), id.as_bytes())
+            || now - req.requested_at >= CODE_TTL_SECS
+        {
+            if now - req.requested_at >= CODE_TTL_SECS {
+                self.pending_pair = None;
+            }
+            return PollOutcome::NotFound;
+        }
+        match req.state {
+            PairRequestState::Pending => PollOutcome::Pending,
+            PairRequestState::Approved => {
+                self.pending_pair = None;
+                PollOutcome::Approved(self.secret.clone())
+            }
+            PairRequestState::Denied => {
+                self.pending_pair = None;
+                PollOutcome::Denied
+            }
+        }
     }
 }
 
@@ -515,5 +638,34 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn one_click_pair_request_approves_denies_and_expires() {
+        let mut p = Pairing::generate().unwrap();
+        let req = p.request_pair(Some("userscript 0.4.7".into()), 1000).unwrap();
+        assert_eq!(p.pending_request(1000).as_ref().map(|v| &v.id), Some(&req.id));
+        assert_eq!(p.poll_request(&req.id, 1005), PollOutcome::Pending);
+
+        // Approve, then poll once -> gets secret and consumes request.
+        p.approve_request(&req.id, 1010).unwrap();
+        assert!(p.is_paired());
+        assert!(p.pending_request(1010).is_none());
+        assert_eq!(
+            p.poll_request(&req.id, 1011),
+            PollOutcome::Approved(p.secret().to_string())
+        );
+        assert_eq!(p.poll_request(&req.id, 1012), PollOutcome::NotFound);
+
+        // Deny flow.
+        let req2 = p.request_pair(None, 2000).unwrap();
+        p.deny_request(&req2.id, 2005).unwrap();
+        assert_eq!(p.poll_request(&req2.id, 2006), PollOutcome::Denied);
+        assert_eq!(p.poll_request(&req2.id, 2007), PollOutcome::NotFound);
+
+        // Expiry flow.
+        let req3 = p.request_pair(None, 3000).unwrap();
+        assert!(p.pending_request(3000 + CODE_TTL_SECS).is_none());
+        assert_eq!(p.poll_request(&req3.id, 3000 + CODE_TTL_SECS), PollOutcome::NotFound);
     }
 }

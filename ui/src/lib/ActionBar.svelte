@@ -28,10 +28,12 @@
     metrics: Metrics;
     handle: string;
     id: string;
+    filedCount?: number;
     onOpenLink?: (url: string) => void;
+    onTag?: () => void;
   }
 
-  let { metrics, handle, id, onOpenLink }: Props = $props();
+  let { metrics, handle, id, filedCount = 0, onOpenLink, onTag }: Props = $props();
 
   const permalink = $derived(tweetUrl(handle, id));
 
@@ -76,6 +78,18 @@
   </div>
 
   <div class="spacer"></div>
+
+  {#if onTag}
+    <button
+      class="group live"
+      class:tagged={filedCount > 0}
+      onclick={onTag}
+      title="Tag / file into folders (Ctrl+click)"
+    >
+      <span class="pill"><Icon name="folder" /></span>
+      {#if filedCount > 0}<span class="count">{filedCount}</span>{/if}
+    </button>
+  {/if}
 
   <button class="group live" onclick={copyLink} title="Copy link to this post">
     <span class="pill"><Icon name="share" /></span>
@@ -145,6 +159,10 @@
 
   .live:hover .count {
     text-decoration: underline;
+  }
+
+  .live.tagged {
+    color: var(--accent);
   }
 
   .count {

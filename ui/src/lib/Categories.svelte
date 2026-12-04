@@ -26,14 +26,17 @@
    * which is where the cycle check lives; this side just shows the error.
    */
   import { untrack } from 'svelte';
-  import type { Category, ClassifyProgress, InferenceView } from './types';
+  import { UNFILED_FILTER, type Category, type ClassifyProgress, type InferenceView } from './types';
   import * as api from './api';
+  import { activePostDrag, flashedCategory } from './postDrag.svelte';
 
   interface Props {
     /** The folder being shown, or null for the whole library. */
     active: string | null;
     /** How many bookmarks exist in total, for the "All" row. */
     total: number;
+    /** How many bookmarks have no folder at all. */
+    unfiled?: number;
     /** `label` is passed alongside so the header can name the open folder. */
     onpick: (id: string | null, label: string | null) => void;
     /** Opens the classifier settings, which live above this panel. */
@@ -42,13 +45,15 @@
     revision: number;
     /** Fired after any edit, so the strip at the top of the feed re-reads. */
     onchanged: () => void;
-    /** Fired after "Unsort everything" clears filings so the feed reloads. */
+    /** Fired after clearing AI filings so the feed reloads. */
     onreset?: () => void;
     /** The strip's `+`: opens this panel's form instead of a second one. */
     addRequest: number;
   }
 
-  let { active, total, onpick, onsettings, revision, onchanged, onreset, addRequest }: Props = $props();
+  let { active, total, unfiled = 0, onpick, onsettings, revision, onchanged, onreset, addRequest }: Props = $props();
+  const draggingPost = $derived(activePostDrag());
+  const flashCat = $derived(flashedCategory());
 
   let cats = $state<Category[]>([]);
   let error = $state<string | null>(null);
@@ -93,7 +98,7 @@
   }
 
   function labelOf(id: string | null): string {
-    if (!id) return 'the library';
+    if (!id || id === UNFILED_FILTER) return 'the library';
     return cats.find((c) => c.id === id)?.label ?? '…';
   }
 
@@ -273,7 +278,7 @@
     clearing = true;
     try {
       infer = await api.classifyReset();
-      note = 'Every post is unsorted. The folders are untouched.';
+      note = 'Cleared classifier filings. Manual tags and folders stay untouched.';
       reload();
       onreset?.();
     } catch (e) {
@@ -324,7 +329,7 @@
 
   /** New folders land inside the open folder, which is where you are looking. */
   function startCreate() {
-    creating = active;
+    creating = active === UNFILED_FILTER ? null : active;
     draft = '';
     editing = undefined;
     error = null;
@@ -382,7 +387,9 @@
     try {
       const next = await api.categoryDelete(id);
       mutated(next);
-      if (active && !next.some((c) => c.id === active)) onpick(null, null);
+      if (active && active !== UNFILED_FILTER && !next.some((c) => c.id === active)) {
+        onpick(null, null);
+      }
       void loadInference();
     } catch (e) {
       fail(e);
@@ -608,6 +615,23 @@
       <span class="n">{total}</span>
     </div>
 
+    <div
+      class="row all"
+      class:on={active === UNFILED_FILTER}
+      role="button"
+      tabindex="0"
+      onclick={() => pick(UNFILED_FILTER, 'Unfiled')}
+      onkeydown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          pick(UNFILED_FILTER, 'Unfiled');
+        }
+      }}
+    >
+      <span class="name">Unfiled</span>
+      <span class="n">{unfiled}</span>
+    </div>
+
     {#each flat as r (r.cat.id)}
       {#if editing === r.cat.id}
         <form
@@ -643,6 +667,11 @@
           class:on={active === r.cat.id}
           class:into={hover?.id === r.cat.id && hover.mode === 'into'}
           class:source={drag?.id === r.cat.id}
+          class:drop-ready={!!draggingPost}
+          class:drop-hover={draggingPost?.hoverId === r.cat.id}
+          class:drop-flash={flashCat === r.cat.id}
+          data-drop-category={r.cat.id}
+          data-drop-category-label={r.cat.label}
           bind:this={rowEl[r.cat.id]}
           style="margin-left: {r.depth * 14}px"
           role="button"
@@ -662,7 +691,17 @@
         >
           {#if r.depth > 0}<span class="twig" aria-hidden="true"></span>{/if}
           <span class="name">{r.cat.label}</span>
-          {#if r.cat.own > 0 && r.cat.total !== r.cat.own}
+          {#if draggingPost?.hoverId === r.cat.id}
+            <span class="drop-badge">
+              {#if draggingPost.alreadyInHover}
+                ✓ Tagged
+              {:else if draggingPost.shiftKey && active && active !== UNFILED_FILTER && active !== r.cat.id}
+                → Move
+              {:else}
+                + Add
+              {/if}
+            </span>
+          {:else if r.cat.own > 0 && r.cat.total !== r.cat.own}
             <span class="n sub" title="{r.cat.own} here, {r.cat.total} including subfolders">
               {r.cat.own}/{r.cat.total}
             </span>
@@ -758,14 +797,14 @@
           class="again"
           onclick={unsortAll}
           disabled={clearing}
-          title="Delete every filing and start clean. The folders stay."
+          title="Clear classifier filings and start clean. Manual tags and folders stay."
         >
           {#if clearing}
-            Unsorting…
+            Clearing…
           {:else if clearArmed}
-            Unsort all {infer.status.filed}? Click again
+            Clear AI filings? Click again
           {:else}
-            Unsort everything
+            Clear AI filings
           {/if}
         </button>
       {/if}
@@ -877,6 +916,28 @@
   .row.into {
     background: var(--bg-active);
     box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .row.drop-ready {
+    transition: transform 120ms ease, background 120ms ease, box-shadow 120ms ease;
+  }
+
+  .row.drop-hover {
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+    transform: scale(1.015);
+  }
+
+  .row.drop-flash {
+    background: color-mix(in srgb, var(--repost) 20%, var(--bg-elevated));
+    box-shadow: inset 0 0 0 1.5px var(--repost);
+  }
+
+  .drop-badge {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    white-space: nowrap;
   }
 
   .name {

@@ -15,19 +15,21 @@
    * the rail), it gets a tab of its own at the end — otherwise the strip would
    * claim nothing is selected while the feed shows a folder.
    */
-  import type { Category } from './types';
+  import { UNFILED_FILTER, type Category } from './types';
   import * as api from './api';
+  import { activePostDrag, flashedCategory } from './postDrag.svelte';
 
   interface Props {
     active: string | null;
     /** Bumped by the rail panel after any edit, so the strip re-reads. */
     revision: number;
+    unfiled?: number;
     onpick: (id: string | null, label: string | null) => void;
     /** "New folder" — the strip's `+` opens the same form as the rail's. */
     onadd: () => void;
   }
 
-  let { active, revision, onpick, onadd }: Props = $props();
+  let { active, revision, unfiled = 0, onpick, onadd }: Props = $props();
 
   let cats = $state<Category[]>([]);
   let strip = $state<HTMLElement | null>(null);
@@ -50,9 +52,13 @@
   const roots = $derived(
     cats.filter((c) => !c.parentId).sort((a, b) => a.position - b.position),
   );
-  const current = $derived(active ? (cats.find((c) => c.id === active) ?? null) : null);
+  const current = $derived(
+    active && active !== UNFILED_FILTER ? (cats.find((c) => c.id === active) ?? null) : null,
+  );
   /** A nested folder, shown as a trailing tab while it is the open one. */
   const nested = $derived(current && current.parentId ? current : null);
+  const draggingPost = $derived(activePostDrag());
+  const flashCat = $derived(flashedCategory());
 
   // Keep the open tab reachable without touching vertical scroll: a plain
   // `scrollIntoView` would also scroll the feed, which is not what changed.
@@ -82,10 +88,26 @@
     All bookmarks
   </button>
 
+  {#if unfiled > 0 || active === UNFILED_FILTER}
+    <button
+      class="tab"
+      class:on={active === UNFILED_FILTER}
+      aria-current={active === UNFILED_FILTER ? 'page' : undefined}
+      bind:this={tabs[UNFILED_FILTER]}
+      onclick={() => choose(UNFILED_FILTER, 'Unfiled')}
+    >
+      Unfiled
+    </button>
+  {/if}
+
   {#each roots as cat (cat.id)}
     <button
       class="tab"
       class:on={active === cat.id}
+      class:drop-hover={draggingPost?.hoverId === cat.id}
+      class:drop-flash={flashCat === cat.id}
+      data-drop-category={cat.id}
+      data-drop-category-label={cat.label}
       aria-current={active === cat.id ? 'page' : undefined}
       bind:this={tabs[cat.id]}
       onclick={() => choose(cat.id, cat.label)}
@@ -98,6 +120,10 @@
     <button
       class="tab"
       class:on={true}
+      class:drop-hover={draggingPost?.hoverId === nested.id}
+      class:drop-flash={flashCat === nested.id}
+      data-drop-category={nested.id}
+      data-drop-category-label={nested.label}
       aria-current="page"
       bind:this={tabs[nested.id]}
       onclick={() => choose(nested.id, nested.label)}
@@ -147,6 +173,15 @@
   .tab.on {
     color: var(--text-primary);
     font-weight: 800;
+  }
+
+  .tab.drop-hover {
+    color: var(--accent);
+    transform: scale(1.04);
+  }
+
+  .tab.drop-flash {
+    color: var(--repost);
   }
 
   /* X's indicator: a short rounded bar under the word, not a full-width rule. */

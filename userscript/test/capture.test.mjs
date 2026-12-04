@@ -598,3 +598,58 @@ test('capture handles bundledScriptVersion notice without disrupting delivery', 
   assert.equal(captures.length, 1);
   assert.equal(queued(world.values).length, 0, 'queue must drain cleanly');
 });
+
+test('paired browser pings /v1/status on boot with X-Xdl-Version', async () => {
+  const world = makeWorld({ fetchImpl: async () => fakeResponse(PAGE) });
+  // Seed a fresh context already carrying a secret by mocking pre-seeded values
+  // via GM storage: we construct a world with secret via a helper or directly check /v1/status.
+  // Re-run script in a context with secret pre-populated.
+  const preSeeded = new Map([['secret', 's'.repeat(64)]]);
+  const preRequests = [];
+  const win2 = {
+    crypto: world.win.crypto,
+    document: { documentElement: {}, body: {}, addEventListener() {}, createElement() { throw new Error('no dom'); } },
+    location: { pathname: '/i/bookmarks' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    fetch: async () => fakeResponse(PAGE),
+    XMLHttpRequest: function () {},
+  };
+  win2.XMLHttpRequest.prototype = { open() {}, send() {} };
+  const ctx2 = vm.createContext({
+    unsafeWindow: win2,
+    location: win2.location,
+    document: win2.document,
+    GM_getValue: (k, d) => (preSeeded.has(k) ? preSeeded.get(k) : d),
+    GM_setValue: (k, v) => void preSeeded.set(k, v),
+    GM_xmlhttpRequest(opts) {
+      preRequests.push(opts);
+      setTimeout(() => {
+        if (opts.url.includes('/v1/hello')) {
+          const probe = new URL(opts.url).searchParams.get('probe');
+          opts.onload({ status: 200, responseText: JSON.stringify({ app: 'xitter-dl', v: 1, probe }) });
+        } else if (opts.url.includes('/v1/status')) {
+          opts.onload({
+            status: 200,
+            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.7' }),
+          });
+        } else {
+          opts.onload({ status: 404, responseText: '{}' });
+        }
+      }, 0);
+    },
+    console: { info() {}, warn() {}, log() {}, error() {} },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    URL,
+    btoa,
+    atob,
+  });
+  vm.runInContext(SCRIPT, ctx2);
+  await wait(80);
+  const statusReq = preRequests.find((r) => r.url.includes('/v1/status'));
+  assert.ok(statusReq, 'paired boot should ping /v1/status');
+  assert.equal(statusReq.headers.Authorization, `Bearer ${'s'.repeat(64)}`);
+  assert.ok(statusReq.headers['X-Xdl-Version'], 'should send script version on /v1/status');
+});

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import type { LibraryStats, PostView, SearchHit } from './lib/types';
+  import { UNFILED_FILTER, type LibraryStats, type PostView, type SearchHit, type SortOrder } from './lib/types';
   import Tweet from './lib/Tweet.svelte';
   import Icon from './lib/Icon.svelte';
   import Snippet from './lib/Snippet.svelte';
@@ -10,6 +10,14 @@
   import CategoryTabs from './lib/CategoryTabs.svelte';
   import TagModal from './lib/TagModal.svelte';
   import * as api from './lib/api';
+  import {
+    activePostDrag,
+    beginPostDrag,
+    cancelPostDrag,
+    endPostDrag,
+    movePostDrag,
+    pulseDropCategory,
+  } from './lib/postDrag.svelte';
   import {
     applyTheme,
     loadThemeChoice,
@@ -45,6 +53,10 @@
    */
   let activeCategory = $state<string | null>(null);
   let activeLabel = $state<string | null>(null);
+  let sortOrder = $state<SortOrder>('bookmarkOrder');
+  let searchAllFolders = $state(false);
+  let toast = $state<{ text: string; undo?: () => Promise<void> } | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
   /** Bumped when the classifier settings change, so the panel re-reads them. */
   let inferenceRevision = $state(0);
   /** Bumped by the rail panel after a folder edit, so the strip re-reads. */
@@ -79,6 +91,12 @@
 
   const list = $derived(hits ? hits.map((h) => h.post) : posts);
   const snippetFor = $derived((id: string) => hits?.find((h) => h.post.id === id)?.snippet ?? null);
+  const dragActive = $derived(activePostDrag());
+  const dragExcerpt = $derived(
+    dragActive
+      ? dragActive.post.text.replace(/\s+/g, ' ').trim().slice(0, 88) || 'this bookmark'
+      : '',
+  );
 
   // ── theme ────────────────────────────────────────────────────────────────
   $effect(() => {
@@ -99,23 +117,23 @@
   let feedGen = 0;
   let searchGen = 0;
 
-  /** Open a folder: it is a different query, and search does not apply to it. */
+  /** Open a folder: it is a different query, and folder-scoped search follows. */
   function pickCategory(id: string | null, label: string | null) {
     if (id !== activeCategory) {
       posts = [];
       complete = false;
+      searchAllFolders = false;
     }
     activeCategory = id;
     activeLabel = label;
     if (query) query = '';
     hits = null;
-    // The effect below notices `activeCategory`; calling refresh here as well
-    // would run two reads of the same list.
   }
 
   async function refresh(reset = false) {
     const gen = ++feedGen;
     const cat = activeCategory;
+    const sort = sortOrder;
     // Only a window with nothing on screen gets the skeleton. A live capture
     // arrives while you are reading, and swapping the feed for placeholder
     // tiles on every batch reads as the app going black and redrawing.
@@ -127,7 +145,7 @@
         // not collapse a 240-row feed back to the first 60 under the reader.
         const want = reset ? PAGE : Math.max(PAGE, posts.length);
         const [nextPosts, nextStats] = await Promise.all([
-          api.listBookmarks(want, 0, cat),
+          api.listBookmarks(want, 0, cat, sort),
           api.stats(),
         ]);
         if (gen !== feedGen) return;
@@ -162,24 +180,88 @@
     tagging = post;
   }
 
-  /** Splice the re-read row in, and keep the folder counts honest. */
-  function onFiled(view: PostView) {
+  function spliceUpdatedPost(view: PostView) {
     const at = posts.findIndex((p) => p.id === view.id);
     if (at >= 0) posts[at] = view;
     if (hits) {
       const hit = hits.find((h) => h.post.id === view.id);
       if (hit) hit.post = view;
     }
-    // The strip and the rail both show folder counts, and a filing moves two
-    // of them; the rail re-reads on its own revision, so both move.
+    if (tagging?.id === view.id) tagging = view;
     categoriesRevision += 1;
     inferenceRevision += 1;
-    tagging = null;
-    // In a folder the list's membership may have just changed, and only SQL
-    // knows whether the new folder is the open one or below it. A reload is
-    // the honest answer here; patching in place would keep a row that no
-    // longer belongs to the folder on screen.
+    if (api.isTauri()) {
+      void api.stats().then((s) => (libraryStats = s)).catch(() => {});
+    }
+  }
+
+  function showToast(text: string, undo?: () => Promise<void>) {
+    toast = { text, undo };
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast = null;
+    }, 5000);
+  }
+
+  /** Splice the re-read row in while keeping TagModal open for multi-tagging. */
+  function onFiled(view: PostView) {
+    spliceUpdatedPost(view);
     if (activeCategory) untrack(() => void refresh());
+  }
+
+  async function removeTag(post: PostView, categoryId: string) {
+    try {
+      const view = await api.unfilePostFrom(post.id, categoryId);
+      spliceUpdatedPost(view);
+      if (activeCategory) void refresh();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function handlePostDrop() {
+    const dropped = endPostDrag();
+    if (!dropped) return;
+    const { post, categoryId, categoryLabel, shiftKey } = dropped;
+    const wasAlready =
+      post.filings?.some((f) => f.categoryId === categoryId) ??
+      post.filed?.categoryId === categoryId;
+    const moveFrom =
+      shiftKey && activeCategory && activeCategory !== UNFILED_FILTER && activeCategory !== categoryId
+        ? activeCategory
+        : null;
+
+    pulseDropCategory(categoryId);
+    try {
+      let view = await api.filePost(post.id, categoryId);
+      if (moveFrom) {
+        view = await api.unfilePostFrom(post.id, moveFrom);
+      }
+      spliceUpdatedPost(view);
+      if (activeCategory === UNFILED_FILTER || moveFrom) {
+        void refresh();
+      }
+      const actionLabel = moveFrom ? 'Moved to' : wasAlready ? 'Already in' : 'Added to';
+      const canUndo = !wasAlready || !!moveFrom;
+      showToast(
+        `${actionLabel} “${categoryLabel}”`,
+        canUndo
+          ? async () => {
+              let reverted: PostView | null = null;
+              if (!wasAlready) {
+                reverted = await api.unfilePostFrom(post.id, categoryId);
+              }
+              if (moveFrom) {
+                reverted = await api.filePost(post.id, moveFrom);
+              }
+              if (reverted) spliceUpdatedPost(reverted);
+              if (activeCategory) void refresh();
+            }
+          : undefined,
+      );
+    } catch (e) {
+      error = String(e);
+    }
   }
 
   /** The next window, appended. Called by the sentinel and by "Load more". */
@@ -187,9 +269,10 @@
     if (!api.isTauri() || complete || loadingMore || hits !== null) return;
     const gen = feedGen;
     const cat = activeCategory;
+    const sort = sortOrder;
     loadingMore = true;
     try {
-      const next = await api.listBookmarks(PAGE, posts.length, cat);
+      const next = await api.listBookmarks(PAGE, posts.length, cat, sort);
       if (gen !== feedGen) return;
       if (next.length < PAGE) complete = true;
       // A capture landing between two pages shifts the offset by one; keyed
@@ -230,6 +313,7 @@
   // untracked leaves one dependency: the folder.
   $effect(() => {
     void activeCategory;
+    void sortOrder;
     untrack(() => void refresh(true));
   });
 
@@ -310,11 +394,12 @@
     };
   });
 
-  // Debounce: search runs on every keystroke in Rust, but there is no reason
-  // to cross the IPC boundary mid-word more than necessary.
+  // Debounce: search runs on every keystroke in Rust, scoped to the open folder
+  // by default (or across all bookmarks when toggled).
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const q = query.trim();
+    const scope = searchAllFolders ? null : activeCategory;
     const gen = ++searchGen;
     clearTimeout(searchTimer);
     if (!q) {
@@ -323,7 +408,7 @@
     }
     searchTimer = setTimeout(async () => {
       try {
-        const res = await api.search(q, 200);
+        const res = await api.search(q, 200, scope);
         if (gen === searchGen) hits = res;
       } catch (e) {
         if (gen === searchGen) error = String(e);
@@ -365,6 +450,11 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    if (dragActive && event.key === 'Escape') {
+      event.preventDefault();
+      cancelPostDrag();
+      return;
+    }
     if (showSettings || tagging) return;
     if (event.key === 'Escape') {
       if (showImport) showImport = false;
@@ -379,7 +469,12 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window
+  onpointermove={movePostDrag}
+  onpointerup={() => void handlePostDrop()}
+  onpointercancel={cancelPostDrag}
+  onkeydown={onKeydown}
+/>
 
 <!--
   The whole frame scrolls as one, so the scrollbar lands on the window edge
@@ -454,27 +549,42 @@
       -->
       <div class="feedhead">
       <header class="listhead" class:hairline={!!query}>
-        <h1>{query ? 'Search' : (activeLabel ?? 'Bookmarks')}</h1>
-        <p class="meta">
-          {#if query}
-            {list.length} result{list.length === 1 ? '' : 's'} for “{query}”
-          {:else if activeCategory}
-            {list.length}{!complete ? '+' : ''} in this folder
-          {:else if libraryStats}
-            {formatCount(libraryStats.bookmarks)} bookmark{libraryStats.bookmarks === 1 ? '' : 's'}
-            {#if libraryStats.removed > 0}
-              · {libraryStats.removed} no longer present
-            {/if}
-          {:else}
-            Your local archive
+        <div class="listhead-top">
+          <div>
+            <h1>{query ? 'Search' : (activeLabel ?? 'Bookmarks')}</h1>
+            <p class="meta">
+              {#if query}
+                {list.length} result{list.length === 1 ? '' : 's'} for “{query}”{#if activeCategory && !searchAllFolders} in {activeLabel}{/if}
+              {:else if activeCategory}
+                {list.length}{!complete ? '+' : ''} in this folder
+              {:else if libraryStats}
+                {formatCount(libraryStats.bookmarks)} bookmark{libraryStats.bookmarks === 1 ? '' : 's'}
+                {#if libraryStats.removed > 0}
+                  · {libraryStats.removed} no longer present
+                {/if}
+              {:else}
+                Your local archive
+              {/if}
+            </p>
+          </div>
+          {#if !query}
+            <select class="sort-select" bind:value={sortOrder} aria-label="Sort bookmarks">
+              <option value="bookmarkOrder">Bookmark order</option>
+              <option value="newestPosted">Newest posted</option>
+              <option value="oldestPosted">Oldest posted</option>
+              <option value="mostLiked">Most liked</option>
+              <option value="mostViewed">Most viewed</option>
+              <option value="recentlyFiled">Recently filed</option>
+            </select>
           {/if}
-        </p>
+        </div>
       </header>
 
       {#if !query}
         <CategoryTabs
           active={activeCategory}
           revision={categoriesRevision}
+          unfiled={libraryStats?.unfiled ?? 0}
           onpick={pickCategory}
           onadd={() => (addFolderSignal += 1)}
         />
@@ -539,7 +649,15 @@
             {#if snippetFor(post.id)}
               <Snippet snippet={snippetFor(post.id)!} />
             {/if}
-            <Tweet {post} variant="timeline" onOpenLink={openLink} />
+            <Tweet
+              {post}
+              variant="timeline"
+              dragging={dragActive?.post.id === post.id}
+              onOpenLink={openLink}
+              onTag={(p) => (tagging = p)}
+              onRemoveTag={(p, cid) => void removeTag(p, cid)}
+              onDragHandleDown={(e, p) => beginPostDrag(e, p)}
+            />
           </div>
         {/each}
 
@@ -569,13 +687,24 @@
             id="xdl-search"
             class="search"
             type="search"
-            placeholder="Search Bookmarks"
+            placeholder={activeCategory && !searchAllFolders ? `Search ${activeLabel}` : 'Search Bookmarks'}
             bind:value={query}
             autocomplete="off"
             spellcheck="false"
           />
           {#if query}<button class="clear" onclick={() => (query = '')} title="Clear">×</button>{/if}
         </div>
+
+        {#if activeCategory && query.trim()}
+          <div class="search-scope">
+            <span class="meta">
+              {searchAllFolders ? 'Searching all bookmarks' : `Scoped to ${activeLabel}`}
+            </span>
+            <button type="button" class="scope-toggle" onclick={() => (searchAllFolders = !searchAllFolders)}>
+              {searchAllFolders ? `Only ${activeLabel}` : 'Search all'}
+            </button>
+          </div>
+        {/if}
 
         {#if showImport}
           <section class="panel">
@@ -603,11 +732,24 @@
           </section>
         {/if}
 
+        <Categories
+          active={activeCategory}
+          total={libraryStats?.bookmarks ?? 0}
+          unfiled={libraryStats?.unfiled ?? 0}
+          onpick={pickCategory}
+          onsettings={() => (showSettings = true)}
+          revision={inferenceRevision}
+          onchanged={() => (categoriesRevision += 1)}
+          onreset={() => void refresh(true)}
+          addRequest={addFolderSignal}
+        />
+
         {#if libraryStats}
           <section class="panel">
             <h3>Library</h3>
             <dl class="stats">
               <div class="stat"><dt>Bookmarks</dt><dd>{formatCount(libraryStats.bookmarks)}</dd></div>
+              <div class="stat"><dt>Unfiled</dt><dd>{formatCount(libraryStats.unfiled)}</dd></div>
               <div class="stat"><dt>Posts</dt><dd>{formatCount(libraryStats.posts)}</dd></div>
               <div class="stat"><dt>Authors</dt><dd>{formatCount(libraryStats.authors)}</dd></div>
               <div class="stat"><dt>Media items</dt><dd>{formatCount(libraryStats.media)}</dd></div>
@@ -621,22 +763,12 @@
         <section class="panel">
           <h3>Shortcuts</h3>
           <div class="keys">
-            <span class="keyrow"><kbd>Ctrl</kbd> + click File a post</span>
+            <span class="keyrow"><kbd>Drag</kbd> Avatar onto a folder (<kbd>Shift</kbd> to move)</span>
+            <span class="keyrow"><kbd>Ctrl</kbd> + click Tag / file a post</span>
             <span class="keyrow"><kbd>/</kbd> Focus search</span>
             <span class="keyrow"><kbd>Esc</kbd> Clear search, close panels</span>
           </div>
         </section>
-
-        <Categories
-          active={activeCategory}
-          total={libraryStats?.bookmarks ?? 0}
-          onpick={pickCategory}
-          onsettings={() => (showSettings = true)}
-          revision={inferenceRevision}
-          onchanged={() => (categoriesRevision += 1)}
-          onreset={() => void refresh(true)}
-          addRequest={addFolderSignal}
-        />
 
         <p class="colophon">Local-first. Nothing leaves this machine.</p>
       </div>
@@ -659,6 +791,47 @@
       void refresh();
     }}
   />
+
+  {#if dragActive}
+    <div
+      class="drag-card"
+      style={`transform: translate3d(${dragActive.x + 14}px, ${dragActive.y + 14}px, 0)`}
+      aria-hidden="true"
+    >
+      <div class="drag-who">@{dragActive.post.author.handle}</div>
+      <div class="drag-excerpt">{dragExcerpt}</div>
+      {#if dragActive.hoverLabel}
+        <div class="drag-target">
+          {#if dragActive.alreadyInHover}
+            ✓ Already in “{dragActive.hoverLabel}”
+          {:else if dragActive.shiftKey && activeCategory && activeCategory !== UNFILED_FILTER && activeCategory !== dragActive.hoverId}
+            → Move to “{dragActive.hoverLabel}”
+          {:else}
+            + Add to “{dragActive.hoverLabel}”
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if toast}
+    <div class="toast" role="status">
+      <span>{toast.text}</span>
+      {#if toast.undo}
+        <button
+          type="button"
+          class="toast-undo"
+          onclick={() => {
+            const u = toast?.undo;
+            toast = null;
+            if (u) void u();
+          }}
+        >
+          Undo
+        </button>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -882,6 +1055,111 @@
 
   .listhead {
     padding: 8px 16px 10px;
+  }
+
+  .listhead-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .sort-select {
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border-radius: 9999px;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .search-scope {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .scope-toggle {
+    color: var(--accent);
+    font-weight: 600;
+    font-size: 12px;
+  }
+
+  .scope-toggle:hover {
+    text-decoration: underline;
+  }
+
+  .drag-card {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 80;
+    pointer-events: none;
+    width: 240px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--accent);
+    background: var(--bg-elevated);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 38%);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .drag-who {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .drag-excerpt {
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .drag-target {
+    margin-top: 2px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%);
+    z-index: 75;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-radius: 9999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 28px rgb(0 0 0 / 35%);
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .toast-undo {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 13px;
+  }
+
+  .toast-undo:hover {
+    text-decoration: underline;
   }
 
   .listhead h1 {

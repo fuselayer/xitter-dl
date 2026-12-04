@@ -20,23 +20,51 @@
   import TweetMedia from './TweetMedia.svelte';
   import TweetCard from './TweetCard.svelte';
   import ActionBar from './ActionBar.svelte';
+  import Icon from './Icon.svelte';
   import { formatDetailTimestamp, formatShortTimestamp, formatObservedSave } from './format';
   import { clockNow } from './clock.svelte';
 
   interface Props {
     post: PostView;
     variant?: 'timeline' | 'detail';
+    dragging?: boolean;
     onOpenLink?: (url: string) => void;
+    onTag?: (post: PostView) => void;
+    onRemoveTag?: (post: PostView, categoryId: string) => void;
+    onDragHandleDown?: (event: PointerEvent, post: PostView) => void;
   }
 
-  let { post, variant = 'timeline', onOpenLink }: Props = $props();
+  let {
+    post,
+    variant = 'timeline',
+    dragging = false,
+    onOpenLink,
+    onTag,
+    onRemoveTag,
+    onDragHandleDown,
+  }: Props = $props();
 
   const t = $derived(post);
   const savedLabel = $derived(formatObservedSave(post.bookmarkedAt, clockNow()));
+  const filings = $derived(
+    post.filings?.length ? post.filings : post.filed ? [post.filed] : [],
+  );
+
+  function maybeDragHeader(e: PointerEvent) {
+    if (!onDragHandleDown) return;
+    if ((e.target as HTMLElement | null)?.closest('a, button')) return;
+    onDragHandleDown(e, post);
+  }
 </script>
 
-<article class="tweet {variant}" class:removed={post.removedAt !== null}>
-  <div class="gutter">
+<article class="tweet {variant}" class:removed={post.removedAt !== null} class:dragging={dragging}>
+  <div
+    class="gutter"
+    class:draggable={!!onDragHandleDown}
+    role="presentation"
+    title={onDragHandleDown ? 'Drag onto a folder to file (Shift to move)' : undefined}
+    onpointerdown={(e) => onDragHandleDown?.(e, post)}
+  >
     <Avatar
       name={t.author.name}
       handle={t.author.handle}
@@ -44,6 +72,11 @@
       blob={t.author.avatarBlob}
       shape={t.author.avatarShape}
     />
+    {#if onDragHandleDown}
+      <div class="drag-grip" aria-hidden="true">
+        <Icon name="grip" size={14} />
+      </div>
+    {/if}
   </div>
 
   <div class="content">
@@ -53,7 +86,7 @@
       </p>
     {/if}
 
-    <header class="byline">
+    <header class="byline" onpointerdown={maybeDragHeader} role="presentation">
       <a
         class="name"
         href="https://x.com/{t.author.handle}"
@@ -148,14 +181,31 @@
       <p class="note">{savedLabel}</p>
     {/if}
 
-    <!--
-      Only a by-hand filing is named in the row. A classifier verdict is
-      already implied by the folder you are looking at, and printing the
-      folder on every row would turn the feed into a folder report; a manual
-      one is a decision the reader made and has to be able to spot.
-    -->
-    {#if post.filed?.manual}
-      <p class="note tag-note">Filed · {post.filed.path}</p>
+    {#if filings.length > 0}
+      <div class="tag-chips">
+        {#each filings as f (f.categoryId)}
+          <span class="tag-chip" class:manual={f.manual} title={f.manual ? 'Manual tag' : 'Classifier filing'}>
+            <button
+              type="button"
+              class="tag-name"
+              onclick={() => onTag?.(post)}
+              disabled={!onTag}
+            >
+              {f.path}
+            </button>
+            {#if onRemoveTag}
+              <button
+                type="button"
+                class="tag-x"
+                title="Remove from {f.path}"
+                onclick={() => onRemoveTag?.(post, f.categoryId)}
+              >
+                ×
+              </button>
+            {/if}
+          </span>
+        {/each}
+      </div>
     {/if}
 
     <!--
@@ -164,7 +214,14 @@
       focused post. Omitting it in the list would make the list look like a
       different product.
     -->
-    <ActionBar metrics={t.metrics} handle={t.author.handle} id={t.id} {onOpenLink} />
+    <ActionBar
+      metrics={t.metrics}
+      handle={t.author.handle}
+      id={t.id}
+      filedCount={filings.length}
+      {onOpenLink}
+      onTag={onTag ? () => onTag(post) : undefined}
+    />
   </div>
 </article>
 
@@ -187,8 +244,38 @@
     opacity: 0.6;
   }
 
+  .tweet.dragging {
+    opacity: 0.35;
+    transition: opacity 120ms ease;
+  }
+
   .gutter {
     flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .gutter.draggable {
+    cursor: grab;
+  }
+
+  .drag-grip {
+    color: var(--text-secondary);
+    opacity: 0;
+    transition: opacity 140ms ease;
+    line-height: 0;
+  }
+
+  .tweet:hover .drag-grip,
+  .tweet.dragging .drag-grip {
+    opacity: 0.7;
+  }
+
+  .drag-grip:hover {
+    opacity: 1;
+    color: var(--accent);
   }
 
   .content {
@@ -258,8 +345,54 @@
     color: var(--text-secondary);
   }
 
-  .tag-note {
+  .tag-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid var(--border);
+    background: var(--bg-hover);
+    font-size: 12px;
+    line-height: 16px;
     color: var(--text-secondary);
+  }
+
+  .tag-chip.manual {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--text-primary);
+  }
+
+  .tag-name {
+    font: inherit;
+    color: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .tag-name:disabled {
+    cursor: default;
+  }
+
+  .tag-x {
+    font: inherit;
+    font-size: 13px;
+    line-height: 1;
+    color: var(--text-secondary);
+    padding: 0 2px;
+    border-radius: 9999px;
+  }
+
+  .tag-x:hover {
+    color: var(--text-primary);
   }
 
   .removed-note {

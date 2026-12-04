@@ -176,8 +176,10 @@ export interface PostView extends Tweet {
    */
   removedAt: number | null;
   source: string;
-  /** The folder this post was filed in, with its full path, or null. */
+  /** First folder this post was filed in, with its full path, or null. */
   filed: Filed | null;
+  /** All folders/tags this post belongs to. */
+  filings: Filed[];
 }
 
 export interface Filed {
@@ -289,7 +291,20 @@ export interface LibraryStats {
   payloads: number;
   /** Posts flagged as no longer present in a later capture. */
   removed: number;
+  /** Bookmarks not filed into any folder yet. */
+  unfiled: number;
 }
+
+/** Sentinel category ID representing bookmarks with no folder assignment. */
+export const UNFILED_FILTER = '__unfiled__';
+
+export type SortOrder =
+  | 'bookmarkOrder'
+  | 'newestPosted'
+  | 'oldestPosted'
+  | 'mostLiked'
+  | 'mostViewed'
+  | 'recentlyFiled';
 
 export interface ImportResult {
   files: number;
