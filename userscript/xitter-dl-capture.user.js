@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.4
+// @version      0.4.5
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -64,7 +64,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.3',
+    scriptVersion: '0.4.5',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -839,6 +839,7 @@
             // Remembered only once the app has been offered the bytes, so a
             // navigation mid-fetch costs one retry rather than a lost image.
             seen.add(mediaKey(item));
+            mediaSeenSave(seen);
             session.thumbs++;
             stored++;
             scheduleFlush();
@@ -939,6 +940,7 @@
           const self = this;
           self.addEventListener('load', function () {
             try {
+              if (self.status < 200 || self.status >= 300) return;
               const url = self.__xdlUrl || '';
               if (!isBookmarkOperation(url)) return;
               // responseText throws for arraybuffer/blob response types.

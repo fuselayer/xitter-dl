@@ -12,17 +12,24 @@
 import { mediaThumb } from './api';
 
 const cache = new Map<string, string | null>();
+const inFlight = new Map<string, Promise<string | null>>();
 
 export function thumbFor(hash: string): Promise<string | null> {
   const hit = cache.get(hash);
   if (hit !== undefined) return Promise.resolve(hit);
-  return mediaThumb(hash)
+  const pending = inFlight.get(hash);
+  if (pending) return pending;
+
+  const req = mediaThumb(hash)
     .then((value) => {
       cache.set(hash, value);
       return value;
     })
-    .catch(() => {
-      cache.set(hash, null);
-      return null;
+    .catch(() => null)
+    .finally(() => {
+      inFlight.delete(hash);
     });
+
+  inFlight.set(hash, req);
+  return req;
 }

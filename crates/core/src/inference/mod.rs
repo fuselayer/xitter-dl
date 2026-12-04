@@ -365,12 +365,31 @@ pub fn build_body(
     criteria: &BTreeMap<String, String>,
     image: Option<(&str, &str)>,
 ) -> serde_json::Value {
+    build_body_with(model, plan, criteria, image, Some("Unsorted"))
+}
+
+/// One classification request body, naming whichever folder serves as the
+/// fallback escape hatch (if it still exists).
+pub fn build_body_with(
+    model: &str,
+    plan: &Plan,
+    criteria: &BTreeMap<String, String>,
+    image: Option<(&str, &str)>,
+    unsorted_label: Option<&str>,
+) -> serde_json::Value {
+    let category_instructions = match unsorted_label.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(label) => format!(
+            "Choose the one folder this post belongs in. Judge by each folder's description, not by whether its name appears in the post. Choose “{label}” when no other folder's description fits, or when the post is only a link, an image, or a fragment with nothing to judge."
+        ),
+        None => "Choose the one folder this post belongs in. Judge by each folder's description, not by whether its name appears in the post.".to_string(),
+    };
+
     let mut questions = serde_json::Map::new();
     questions.insert(
         CATEGORY_QUESTION.to_string(),
         serde_json::json!({
             "type": "choice",
-            "instructions": "Choose the one folder this post belongs in. Judge by each folder's description, not by whether its name appears in the post. Choose “Unsorted” when no other folder's description fits, or when the post is only a link, an image, or a fragment with nothing to judge.",
+            "instructions": category_instructions,
             "criteria": criteria,
         }),
     );

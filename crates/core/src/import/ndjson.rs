@@ -293,7 +293,12 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                 // Trust the response's content type when it has one, sniff
                 // otherwise. A type we do not store is refused by `put`, which
                 // is the one place that decides what can become a file name.
-                let mime = match mime.filter(|m| !m.is_empty()) {
+                let mime = match mime
+                    .as_deref()
+                    .and_then(|m| m.split(';').next())
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .filter(|m| !m.is_empty())
+                {
                     Some(m) => m,
                     None => match crate::media::sniff_image_mime(&bytes) {
                         Some(m) => m.to_string(),

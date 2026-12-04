@@ -77,7 +77,10 @@ pub fn list(conn: &Connection) -> Result<Vec<Category>> {
     let mut counts = std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT category_id, COUNT(*) FROM post_categories GROUP BY category_id",
+            "SELECT pc.category_id, COUNT(*)
+               FROM post_categories pc
+               JOIN bookmarks b ON b.post_id = pc.post_id
+              GROUP BY pc.category_id",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -219,7 +222,26 @@ pub fn move_to(
     if parent_id == Some(id) {
         return Err(Error::Invalid("a folder cannot contain itself".into()));
     }
+
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT parent_id FROM categories WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::Invalid("no such category".into()))?;
+
     if let Some(parent) = parent_id {
+        let parent_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)",
+            params![parent],
+            |r| r.get(0),
+        )?;
+        if !parent_exists {
+            return Err(Error::Invalid("no such category".into()));
+        }
+
         let mut cursor = Some(parent.to_string());
         let mut guard = 0;
         while let Some(current) = cursor {
@@ -243,36 +265,52 @@ pub fn move_to(
         }
     }
 
-    let position = match position {
-        Some(p) => p,
-        None => conn.query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM categories
-              WHERE parent_id IS ?1 AND id <> ?2",
-            params![parent_id, id],
-            |r| r.get(0),
-        )?,
+    let apply_move = |c: &Connection| -> Result<()> {
+        let mut siblings: Vec<String> = {
+            let mut stmt = c.prepare(
+                "SELECT id FROM categories WHERE parent_id IS ?1 AND id <> ?2
+                  ORDER BY position, label, rowid",
+            )?;
+            let mut rows = stmt.query(params![parent_id, id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row.get(0)?);
+            }
+            out
+        };
+
+        let insert_at = match position {
+            Some(p) if p <= 0 => 0,
+            Some(p) => (p as usize).min(siblings.len()),
+            None => siblings.len(),
+        };
+        siblings.insert(insert_at, id.to_string());
+
+        c.execute(
+            "UPDATE categories SET parent_id = ?2, position = ?3 WHERE id = ?1",
+            params![id, parent_id, insert_at as i64],
+        )?;
+        for (index, sib) in siblings.iter().enumerate() {
+            c.execute(
+                "UPDATE categories SET position = ?2 WHERE id = ?1",
+                params![sib, index as i64],
+            )?;
+        }
+
+        if previous.as_deref() != parent_id {
+            resequence(c, previous.as_deref())?;
+        }
+        Ok(())
     };
 
-    let previous: Option<String> = conn
-        .query_row(
-            "SELECT parent_id FROM categories WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        apply_move(&tx)?;
+        tx.commit()?;
+    } else {
+        apply_move(conn)?;
+    }
 
-    let n = conn.execute(
-        "UPDATE categories SET parent_id = ?2, position = ?3 WHERE id = ?1",
-        params![id, parent_id, position],
-    )?;
-    if n == 0 {
-        return Err(Error::Invalid("no such category".into()));
-    }
-    resequence(conn, parent_id)?;
-    if previous.as_deref() != parent_id {
-        resequence(conn, previous.as_deref())?;
-    }
     Ok(())
 }
 
@@ -409,9 +447,9 @@ pub fn unfile(conn: &Connection, post_id: &str) -> Result<bool> {
 fn next_id(conn: &Connection) -> Result<String> {
     // Readable ids keep hand-edited databases and CLI output legible; the
     // tree is small, so a counter per prefix is fine.
-    let n: i64 = conn.query_row("SELECT COUNT(*) + 1 FROM categories", [], |r| r.get(0))?;
-    let mut candidate = format!("c{n:04}");
+    let mut n: i64 = conn.query_row("SELECT COUNT(*) + 1 FROM categories", [], |r| r.get(0))?;
     loop {
+        let candidate = format!("c{n:04}");
         let taken: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM categories WHERE id = ?1",
@@ -422,7 +460,7 @@ fn next_id(conn: &Connection) -> Result<String> {
         if taken.is_none() {
             return Ok(candidate);
         }
-        candidate = format!("c{}", crate::now() * 1000 + n);
+        n += 1;
     }
 }
 
@@ -519,7 +557,12 @@ mod tests {
         let conn = db();
         conn.execute(
             "INSERT INTO posts (id, text, first_seen_at, source)
-             VALUES ('p1', 'hello', 0, 'capture'), ('p2', 'world', 0, 'capture')",
+             VALUES ('p1', 'hello', 0, 'capture'), ('p2', 'world', 0, 'capture'), ('q1', 'quoted', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (post_id, observed_at) VALUES ('p1', 0), ('p2', 0)",
             [],
         )
         .unwrap();
@@ -527,13 +570,46 @@ mod tests {
         let ai = create(&conn, Some(&tech.id), "AI", "Models").unwrap();
         assign(&conn, "p1", &tech.id).unwrap();
         assign(&conn, "p2", &ai.id).unwrap();
+        assign(&conn, "q1", &ai.id).unwrap();
 
         let all = list(&conn).unwrap();
         let parent = all.iter().find(|c| c.id == tech.id).unwrap();
         let child = all.iter().find(|c| c.id == ai.id).unwrap();
         assert_eq!(parent.own, 1);
-        assert_eq!(parent.total, 2, "parent count includes the child's posts");
+        assert_eq!(parent.total, 2, "parent count includes the child's bookmarked posts only");
+        assert_eq!(child.own, 1);
         assert_eq!(child.total, 1);
+    }
+
+    #[test]
+    fn move_to_reorders_siblings_in_both_directions() {
+        let conn = db();
+        let a = create(&conn, None, "A", "").unwrap();
+        let _b = create(&conn, None, "B", "").unwrap();
+        let c = create(&conn, None, "C", "").unwrap();
+
+        // Move C before A (position 0): order becomes C, A, B.
+        move_to(&conn, &c.id, None, Some(0)).unwrap();
+        let labels: Vec<String> = list(&conn).unwrap().into_iter().map(|x| x.label).collect();
+        assert_eq!(labels, vec!["C", "A", "B"]);
+
+        // Move A after B (position 2): order becomes C, B, A.
+        move_to(&conn, &a.id, None, Some(2)).unwrap();
+        let labels: Vec<String> = list(&conn).unwrap().into_iter().map(|x| x.label).collect();
+        assert_eq!(labels, vec!["C", "B", "A"]);
+    }
+
+    #[test]
+    fn creating_after_deleting_a_middle_category_does_not_collide() {
+        let conn = db();
+        let _a = create(&conn, None, "A", "").unwrap();
+        let b = create(&conn, None, "B", "").unwrap();
+        let _c = create(&conn, None, "C", "").unwrap();
+
+        delete(&conn, &b.id).unwrap();
+        let d = create(&conn, None, "D", "").unwrap();
+        let e = create(&conn, None, "E", "").unwrap();
+        assert_ne!(d.id, e.id);
     }
 
     #[test]

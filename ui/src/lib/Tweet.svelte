@@ -32,7 +32,7 @@
   let { post, variant = 'timeline', onOpenLink }: Props = $props();
 
   const t = $derived(post);
-  const savedLabel = $derived(formatObservedSave(post.bookmarkedAt));
+  const savedLabel = $derived(formatObservedSave(post.bookmarkedAt, clockNow()));
 </script>
 
 <article class="tweet {variant}" class:removed={post.removedAt !== null}>
@@ -112,7 +112,7 @@
           <span class="handle">@{t.quoted.author.handle}</span>
           {#if t.quoted.createdAt}
             <span class="handle dot-sep"></span>
-            <span class="handle">{formatShortTimestamp(t.quoted.createdAt)}</span>
+            <span class="handle">{formatShortTimestamp(t.quoted.createdAt, clockNow())}</span>
           {/if}
         </header>
         <TweetText

@@ -31,7 +31,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::categories;
 use crate::error::{Error, Result};
 
-use super::{criteria_of, plan, taxonomy_hash, Client, Outcome, Plan};
+use super::{compose_state, criteria_of, plan, taxonomy_hash, Client, Outcome, Plan};
 
 /// Requests in flight per wave, per worker. Eight is enough to hide latency
 /// without piling up a hundred queued posts behind one rate limit.
@@ -44,10 +44,10 @@ const WAVES_PER_WORKER: usize = 4;
 /// files 190 posts and then apologises.
 const RATE_STALLS: u32 = 3;
 const RATE_PAUSE: Duration = Duration::from_secs(60);
-/// The pause is spent in ticks so the panel can count it down — and so Stop
-/// works while the run is waiting, which is when a person is most likely to
-/// press it.
+/// The pause is reported in ticks so the panel can count it down — while
+/// checking Stop at 100ms granularity so Stop still feels immediate.
 const PAUSE_TICK: Duration = Duration::from_secs(5);
+const PAUSE_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -113,7 +113,11 @@ pub struct Status {
 /// What a run needs to know about the library right now.
 pub fn status(conn: &Connection, hash: &str, model: &str) -> Result<Status> {
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM bookmarks", [], |r| r.get(0))?;
-    let filed: i64 = conn.query_row("SELECT COUNT(*) FROM post_categories", [], |r| r.get(0))?;
+    let filed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM post_categories pc JOIN bookmarks b ON b.post_id = pc.post_id",
+        [],
+        |r| r.get(0),
+    )?;
     let pending: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bookmarks b
            JOIN posts p ON p.id = b.post_id
@@ -162,6 +166,10 @@ pub fn run(
     let criteria = criteria_of(cats)?;
     let hash = taxonomy_hash(cats);
     let model = client.config().model.clone();
+    let unsorted_label = cats
+        .iter()
+        .find(|c| c.id == categories::UNSORTED_ID)
+        .map(|c| c.label.trim().to_string());
 
     let mut by_label: BTreeMap<&str, &str> = BTreeMap::new();
     for cat in cats {
@@ -184,20 +192,34 @@ pub fn run(
     // criteria map rather than the map itself; otherwise the first wave takes
     // ownership and the second cannot be built.
     let criteria = &criteria;
+    let unsorted_ref = unsorted_label.as_deref();
 
-    let workers = opts.workers.clamp(1, 16);
-    let wave_size = workers * WAVES_PER_WORKER;
+    // Low-RPM accounts (e.g. 1 RPM or 10 RPM) gain nothing from parallel waves
+    // and would otherwise queue up to 16 posts behind a single failure.
+    let (workers, wave_size) = if client.config().requests_per_minute <= 10 {
+        (1, 1)
+    } else {
+        let w = opts.workers.clamp(1, 16);
+        (w, w * WAVES_PER_WORKER)
+    };
+
     let mut done = 0u64;
     let mut stalls = 0u32;
+    let mut idx = 0usize;
 
-    for wave in candidates.chunks(wave_size) {
+    while idx < candidates.len() {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
         }
 
+        let end = (idx + wave_size).min(candidates.len());
+        let wave = &candidates[idx..end];
         let mut wave_filed = 0u64;
         let mut wave_failed = 0u64;
+        let mut wave_rate_limited: Option<String> = None;
+        let mut wave_fatal: Option<String> = None;
+        let wave_stop = AtomicBool::new(false);
 
         append_log(
             media_dir,
@@ -222,13 +244,20 @@ pub fn run(
                         continue;
                     }
                     let tx = tx.clone();
+                    let wave_stop = &wave_stop;
                     scope.spawn(move || {
                         for cand in slice {
-                            if cancel.load(Ordering::Relaxed) {
+                            if cancel.load(Ordering::Relaxed) || wave_stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let outcome =
-                                classify_one(client, media_dir, cand, &criteria, opts.send_images);
+                            let outcome = classify_one(
+                                client,
+                                media_dir,
+                                cand,
+                                criteria,
+                                opts.send_images,
+                                unsorted_ref,
+                            );
                             if tx.send((cand.id.clone(), outcome)).is_err() {
                                 break;
                             }
@@ -272,10 +301,11 @@ pub fn run(
                                 category_id,
                                 Some(outcome.confidence),
                                 outcome.score,
-                                &outcome.model,
+                                &model,
                                 &hash,
                             ) {
                                 write_error = Some(e);
+                                wave_stop.store(true, Ordering::Relaxed);
                                 break;
                             }
                             wave_filed += 1;
@@ -299,7 +329,17 @@ pub fn run(
                                 }),
                             );
                             if report.first_error.is_none() {
-                                report.first_error = Some(message);
+                                report.first_error = Some(message.clone());
+                            }
+                            match e {
+                                Error::ProviderFatal(_) => {
+                                    wave_fatal.get_or_insert(message);
+                                    wave_stop.store(true, Ordering::Relaxed);
+                                }
+                                Error::RateLimited(_) => {
+                                    wave_rate_limited.get_or_insert(message);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -334,47 +374,68 @@ pub fn run(
             break;
         }
 
+        if wave_fatal.is_some() {
+            report.cancelled = true;
+            break;
+        }
+
         if wave_filed == 0 && wave_failed > 0 {
             // A wave that fails completely is a bad key, a dead endpoint, or a
             // rate limit. The first two will not improve by waiting, so they
             // stop the run; the third is exactly what waiting fixes.
-            if is_rate_limit(report.first_error.as_deref().unwrap_or("")) && stalls < RATE_STALLS {
-                stalls += 1;
-                report.rate_limited = true;
-                append_log(media_dir, &serde_json::json!({
-                    "at": crate::now(),
-                    "paused_seconds": RATE_PAUSE.as_secs(),
-                    "reason": report.first_error,
-                }));
-                let reason = report.first_error.clone().unwrap_or_default();
-                let mut waited = 0u64;
-                while waited < RATE_PAUSE.as_secs() {
-                    if cancel.load(Ordering::Relaxed) {
-                        report.cancelled = true;
+            if let Some(reason) = wave_rate_limited {
+                if stalls < RATE_STALLS {
+                    stalls += 1;
+                    report.rate_limited = true;
+                    append_log(
+                        media_dir,
+                        &serde_json::json!({
+                            "at": crate::now(),
+                            "paused_seconds": RATE_PAUSE.as_secs(),
+                            "reason": reason,
+                        }),
+                    );
+                    let total_ms = RATE_PAUSE.as_millis() as u64;
+                    let tick_ms = PAUSE_TICK.as_millis() as u64;
+                    let slice_ms = PAUSE_SLICE.as_millis() as u64;
+                    let mut waited_ms = 0u64;
+                    let mut next_tick_ms = 0u64;
+                    while waited_ms < total_ms {
+                        if cancel.load(Ordering::Relaxed) {
+                            report.cancelled = true;
+                            break;
+                        }
+                        if waited_ms >= next_tick_ms {
+                            let left = (total_ms - waited_ms + 999) / 1000;
+                            progress(&Progress {
+                                done,
+                                considered,
+                                failed: report.failed,
+                                message: Some(if waited_ms == 0 {
+                                    format!("{reason} — retrying in {left}s")
+                                } else {
+                                    format!("Retrying in {left}s")
+                                }),
+                            });
+                            next_tick_ms += tick_ms;
+                        }
+                        std::thread::sleep(PAUSE_SLICE);
+                        waited_ms += slice_ms;
+                    }
+                    if report.cancelled {
                         break;
                     }
-                    let left = RATE_PAUSE.as_secs() - waited;
-                    progress(&Progress {
-                        done,
-                        considered,
-                        failed: report.failed,
-                        message: Some(if waited == 0 {
-                            format!("{reason} — retrying in {left}s")
-                        } else {
-                            format!("Retrying in {left}s")
-                        }),
-                    });
-                    std::thread::sleep(PAUSE_TICK);
-                    waited += PAUSE_TICK.as_secs();
+                    // Undo the failed attempt's counters and retry this same wave.
+                    done = done.saturating_sub(wave_failed);
+                    report.failed = report.failed.saturating_sub(wave_failed);
+                    continue;
                 }
-                if report.cancelled {
-                    break;
-                }
-                continue;
             }
             report.cancelled = true;
             break;
         }
+
+        idx = end;
     }
 
     append_log(
@@ -393,16 +454,6 @@ pub fn run(
     );
 
     Ok(report)
-}
-
-/// True when the provider's sentence is about pace rather than permission.
-fn is_rate_limit(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    m.contains("429")
-        || m.contains("rate limit")
-        || m.contains("rate-limit")
-        || m.contains("too many requests")
-        || m.contains("quota")
 }
 
 /// Append one line to `classify.log` beside the library.
@@ -425,18 +476,32 @@ fn classify_one(
     cand: &Candidate,
     criteria: &BTreeMap<String, String>,
     send_images: bool,
+    unsorted_label: Option<&str>,
 ) -> Result<Outcome> {
-    let plan = plan(&cand.text, cand.quoted.as_deref(), cand.image.is_some(), send_images);
-    match &plan {
+    let p = plan(&cand.text, cand.quoted.as_deref(), cand.image.is_some(), send_images);
+    match &p {
         Plan::Image { .. } => {
             let Some(image) = &cand.image else {
-                return client.classify(&plan, criteria, None);
+                return client.classify_with_unsorted(&p, criteria, None, unsorted_label);
             };
             let path = media_dir.join(&image.path);
-            let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-            client.classify(&plan, criteria, Some((&image.format, &bytes)))
+            match std::fs::read(&path) {
+                Ok(bytes) => client.classify_with_unsorted(
+                    &p,
+                    criteria,
+                    Some((&image.format, &bytes)),
+                    unsorted_label,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let fallback = Plan::Text {
+                        state: compose_state(&cand.text, cand.quoted.as_deref()),
+                    };
+                    client.classify_with_unsorted(&fallback, criteria, None, unsorted_label)
+                }
+                Err(e) => Err(Error::io(&path, e)),
+            }
         }
-        Plan::Text { .. } => client.classify(&plan, criteria, None),
+        Plan::Text { .. } => client.classify_with_unsorted(&p, criteria, None, unsorted_label),
     }
 }
 
@@ -585,5 +650,32 @@ mod tests {
         assert_eq!(format_for("image/webp"), None);
         assert_eq!(format_for("image/jpeg"), Some("jpg"));
         assert_eq!(format_for("image/png"), Some("png"));
+    }
+
+    #[test]
+    fn status_filed_counts_bookmarked_posts_only() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::configure(&conn).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO posts (id, text, first_seen_at, source)
+             VALUES ('p1', 'bookmarked', 0, 'capture'), ('q1', 'quoted only', 0, 'capture')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO bookmarks (post_id, observed_at) VALUES ('p1', 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, label, criteria, created_at) VALUES ('c1', 'AI', '', 0)",
+            [],
+        )
+        .unwrap();
+        crate::categories::file(&conn, "p1", "c1", Some(0.9), None, "jev-x", "h").unwrap();
+        crate::categories::file(&conn, "q1", "c1", Some(0.9), None, "jev-x", "h").unwrap();
+
+        let s = status(&conn, "h", "jev-x").unwrap();
+        assert_eq!(s.total, 1);
+        assert_eq!(s.filed, 1);
+        assert_eq!(s.pending, 0);
     }
 }

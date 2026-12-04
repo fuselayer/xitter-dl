@@ -225,12 +225,13 @@ pub fn upsert_tweet(
 ) -> Result<bool> {
     upsert_author(conn, &tweet.author, observed_at)?;
 
-    let raw_json = match raw {
-        Some(v) => serde_json::to_string(v).unwrap_or_default(),
+    let (raw_json, raw_is_x) = match raw {
+        Some(v) => (serde_json::to_string(v).unwrap_or_default(), 1i64),
         // No raw subtree available. Store our model instead so the row is
         // never unreadable; `read` distinguishes the two shapes.
-        None => serde_json::to_string(tweet).unwrap_or_default(),
+        None => (serde_json::to_string(tweet).unwrap_or_default(), 0i64),
     };
+    let author_id = (!tweet.author.id.is_empty()).then_some(tweet.author.id.as_str());
     let media_count = tweet.media.len() as i64;
     let has_video = tweet
         .media
@@ -268,7 +269,7 @@ pub fn upsert_tweet(
             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?24, NULL, ?25
          )
          ON CONFLICT(id) DO UPDATE SET
-            author_id       = excluded.author_id,
+            author_id       = COALESCE(excluded.author_id, posts.author_id),
             text            = CASE
                                 WHEN excluded.is_long_form = 1 OR posts.is_long_form = 0
                                 THEN excluded.text ELSE posts.text END,
@@ -291,13 +292,19 @@ pub fn upsert_tweet(
             card_kind       = COALESCE(excluded.card_kind, posts.card_kind),
             card_domain     = COALESCE(excluded.card_domain, posts.card_domain),
             parser_version  = excluded.parser_version,
-            raw_tweet       = excluded.raw_tweet,
+            raw_tweet       = CASE
+                                WHEN posts.is_long_form = 1 AND excluded.is_long_form = 0
+                                  THEN posts.raw_tweet
+                                WHEN ?26 = 0 AND (posts.raw_tweet LIKE '%\"legacy\":%' OR posts.raw_tweet LIKE '%\"__typename\":%')
+                                  THEN posts.raw_tweet
+                                ELSE excluded.raw_tweet
+                              END,
             last_seen_at    = excluded.last_seen_at,
             -- Seen again means present again, so a removal flag is cleared.
             removed_at      = NULL",
         params![
             tweet.id,
-            tweet.author.id,
+            author_id,
             tweet.text,
             if tweet.is_long_form { Some(tweet.text.as_str()) } else { None },
             tweet.is_long_form as i64,
@@ -321,6 +328,7 @@ pub fn upsert_tweet(
             raw_json,
             observed_at,
             source,
+            raw_is_x,
         ],
     )?;
 
@@ -336,7 +344,16 @@ pub fn upsert_tweet(
         if depth == 0 {
             // Recover the quoted post's own subtree from the parent's raw, so
             // it too is stored verbatim rather than as our interpretation.
-            let quoted_raw = raw.and_then(|r| r.pointer("/quoted_status_result/result"));
+            let unwrapped = raw.and_then(|r| {
+                if r.get("__typename").and_then(Value::as_str)
+                    == Some("TweetWithVisibilityResults")
+                {
+                    r.get("tweet")
+                } else {
+                    Some(r)
+                }
+            });
+            let quoted_raw = unwrapped.and_then(|r| r.pointer("/quoted_status_result/result"));
             upsert_tweet(conn, quoted, quoted_raw, source, observed_at, depth + 1)?;
         }
         conn.execute(
@@ -615,8 +632,12 @@ fn refresh_search_doc(conn: &Connection, tweet: &Tweet) -> Result<()> {
         "INSERT INTO search_docs (post_id, text, note_text, author_handle, author_name, alt_text, link_titles)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(post_id) DO UPDATE SET
-            text          = excluded.text,
-            note_text     = excluded.note_text,
+            text          = CASE
+                              WHEN excluded.note_text <> '' OR search_docs.note_text = ''
+                              THEN excluded.text ELSE search_docs.text END,
+            note_text     = CASE
+                              WHEN excluded.note_text <> '' THEN excluded.note_text
+                              ELSE search_docs.note_text END,
             author_handle = excluded.author_handle,
             author_name   = excluded.author_name,
             alt_text      = excluded.alt_text,
@@ -802,6 +823,88 @@ mod tests {
             .unwrap();
         assert_eq!(text, "the beginning and the whole long ending");
         assert_eq!(is_long, 1);
+
+        let view = crate::db::read::get_post(l.conn(), "123").unwrap().unwrap();
+        assert_eq!(view.tweet.text, "the beginning and the whole long ending");
+
+        let hits = crate::search::search(l.conn(), "ending", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn visibility_wrapped_quote_preserves_quoted_raw_tweet() {
+        let l = lib();
+        let body = serde_json::json!({
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "TweetWithVisibilityResults",
+                        "tweet": {
+                            "__typename": "Tweet",
+                            "rest_id": "200",
+                            "core": { "user_results": { "result": {
+                                "rest_id": "42",
+                                "core": { "name": "Ada", "screen_name": "ada" }
+                            }}},
+                            "legacy": {
+                                "id_str": "200",
+                                "full_text": "quoting",
+                                "entities": { "urls": [] }
+                            },
+                            "quoted_status_result": {
+                                "result": {
+                                    "__typename": "Tweet",
+                                    "rest_id": "201",
+                                    "core": { "user_results": { "result": {
+                                        "rest_id": "43",
+                                        "core": { "name": "Grace", "screen_name": "grace" }
+                                    }}},
+                                    "legacy": {
+                                        "id_str": "201",
+                                        "full_text": "quoted text",
+                                        "entities": { "urls": [] }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        store_payload(l.conn(), &body, Some("Bookmarks"), SOURCE_CAPTURE, 1000).unwrap();
+        let raw_quoted: String = l
+            .conn()
+            .query_row("SELECT raw_tweet FROM posts WHERE id = '201'", [], |r| r.get(0))
+            .unwrap();
+        assert!(raw_quoted.contains("\"legacy\""), "expected X raw_tweet, got {raw_quoted}");
+    }
+
+    #[test]
+    fn a_tweet_with_no_author_id_inserts_without_foreign_key_error() {
+        let l = lib();
+        let body = serde_json::json!({
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "300",
+                        "legacy": {
+                            "id_str": "300",
+                            "full_text": "orphan author",
+                            "entities": { "urls": [] }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let stats = store_payload(l.conn(), &body, Some("Bookmarks"), SOURCE_CAPTURE, 1000).unwrap();
+        assert_eq!(stats.new, 1);
+        let post = crate::db::read::get_post(l.conn(), "300").unwrap().unwrap();
+        assert_eq!(post.tweet.text, "orphan author");
     }
 
     #[test]

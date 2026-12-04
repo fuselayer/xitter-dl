@@ -235,7 +235,7 @@ fn category_create(
     label: String,
     criteria: Option<String>,
 ) -> Result<Vec<Category>, String> {
-    let lib = state.reader()?;
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::create(
         lib.conn(),
         parent.as_deref(),
@@ -253,7 +253,7 @@ fn category_update(
     label: String,
     criteria: Option<String>,
 ) -> Result<Vec<Category>, String> {
-    let lib = state.reader()?;
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::update(lib.conn(), &id, &label, criteria.as_deref().unwrap_or("")).map_err(err)?;
     categories::list(lib.conn()).map_err(err)
 }
@@ -266,14 +266,14 @@ fn category_move(
     parent: Option<String>,
     position: Option<i64>,
 ) -> Result<Vec<Category>, String> {
-    let lib = state.reader()?;
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::move_to(lib.conn(), &id, parent.as_deref(), position).map_err(err)?;
     categories::list(lib.conn()).map_err(err)
 }
 
 #[tauri::command]
 fn category_delete(state: State<'_, AppState>, id: String) -> Result<Vec<Category>, String> {
-    let lib = state.reader()?;
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::delete(lib.conn(), &id).map_err(err)?;
     categories::list(lib.conn()).map_err(err)
 }
@@ -289,7 +289,7 @@ fn file_post(
     post_id: String,
     category_id: String,
 ) -> Result<PostView, String> {
-    let lib = state.reader()?;
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::file_manual(lib.conn(), &post_id, &category_id).map_err(err)?;
     read::get_post(lib.conn(), &post_id)
         .map_err(err)?
@@ -300,7 +300,7 @@ fn file_post(
 /// about it again.
 #[tauri::command]
 fn unfile_post(state: State<'_, AppState>, post_id: String) -> Result<PostView, String> {
-    let lib = state.reader()?;
+    let lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
     categories::unfile(lib.conn(), &post_id).map_err(err)?;
     read::get_post(lib.conn(), &post_id)
         .map_err(err)?
@@ -341,9 +341,10 @@ fn inference_view(state: &AppState) -> Result<InferenceView, String> {
     let cats = categories::list(lib.conn()).map_err(err)?;
     let hash = taxonomy_hash(&cats);
     let status = classify_status_of(lib.conn(), &hash, &settings.provider.model).map_err(err)?;
+    let key_hint = keys::get(&settings.provider.id).map(|k| keys::hint(&k));
     Ok(InferenceView {
-        has_key: keys::get(&settings.provider.id).is_some(),
-        key_hint: keys::get(&settings.provider.id).map(|k| keys::hint(&k)),
+        has_key: key_hint.is_some(),
+        key_hint,
         provider: settings.provider,
         presets: PRESETS,
         send_images: settings.send_images,

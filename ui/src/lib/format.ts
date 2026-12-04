@@ -93,7 +93,7 @@ export function formatShortTimestamp(unixSeconds: number | null, nowMs = Date.no
 }
 
 /** `saved (observed) 3m ago` — the honest label for a continuous-capture time. */
-export function formatObservedSave(unixSeconds: number | null): string | null {
+export function formatObservedSave(unixSeconds: number | null, nowMs = Date.now()): string | null {
   if (!unixSeconds) return null;
-  return `saved (observed) ${formatShortTimestamp(unixSeconds)}`;
+  return `saved (observed) ${formatShortTimestamp(unixSeconds, nowMs)}`;
 }

@@ -140,11 +140,15 @@
     start: number,
     end: number,
     expected: string,
+    opts: { allowUrl?: boolean; caseInsensitive?: boolean } = {},
   ): [number, number] | null {
     if (start < 0 || end > s.length || start >= end) return null;
 
     const isUrl = (t: string) => /^https?:\/\/\S+$/.test(t);
-    const ok = (t: string) => t === expected || isUrl(t);
+    const ok = (t: string) =>
+      t === expected ||
+      (opts.caseInsensitive === true && t.toLowerCase() === expected.toLowerCase()) ||
+      (opts.allowUrl === true && isUrl(t));
 
     // Interpretation 1: indices are already UTF-16 offsets.
     if (ok(s.slice(start, end))) return [start, end];
@@ -174,7 +178,7 @@
 
     for (const u of entities.urls) {
       if (hasMedia && isMediaSelfLink(u)) continue;
-      const span = resolve(text, u.start, u.end, u.url);
+      const span = resolve(text, u.start, u.end, u.url, { allowUrl: true });
       if (!span) continue;
       found.push({
         start: span[0],
@@ -190,7 +194,7 @@
     }
 
     for (const m of entities.mentions) {
-      const span = resolve(text, m.start, m.end, `@${m.handle}`);
+      const span = resolve(text, m.start, m.end, `@${m.handle}`, { caseInsensitive: true });
       if (!span) continue;
       found.push({
         start: span[0],
@@ -205,7 +209,7 @@
     }
 
     for (const h of entities.hashtags) {
-      const span = resolve(text, h.start, h.end, `#${h.text}`);
+      const span = resolve(text, h.start, h.end, `#${h.text}`, { caseInsensitive: true });
       if (!span) continue;
       found.push({
         start: span[0],
@@ -220,7 +224,7 @@
     }
 
     for (const s of entities.symbols) {
-      const span = resolve(text, s.start, s.end, `$${s.text}`);
+      const span = resolve(text, s.start, s.end, `$${s.text}`, { caseInsensitive: true });
       if (!span) continue;
       found.push({
         start: span[0],
@@ -257,7 +261,7 @@
     if (hasMedia) {
       const last = out[out.length - 1];
       if (last !== undefined && last.kind === 'text') {
-        const trimmed = last.text.replace(/\s*https:\/\/t\.co\/[A-Za-z0-9]+$/, '');
+        const trimmed = last.text.replace(/\s*https?:\/\/t\.co\/[A-Za-z0-9]+\s*$/, '');
         if (trimmed !== last.text) {
           if (trimmed) out[out.length - 1] = { kind: 'text', text: trimmed };
           else out.pop();
@@ -330,6 +334,7 @@
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: var(--clamp-lines, 5);
+    line-clamp: var(--clamp-lines, 5);
     overflow: hidden;
   }
 

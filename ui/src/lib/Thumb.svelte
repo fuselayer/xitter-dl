@@ -9,7 +9,6 @@
    * The cache lives in `thumbs.ts` rather than here, so an avatar and a media
    * grid showing the same file cost one IPC round trip between them.
    */
-  import { onMount } from 'svelte';
   import type { MediaBlob } from './types';
   import { thumbFor } from './thumbs';
 
@@ -22,9 +21,14 @@
 
   let url = $state<string | null>(null);
 
-  onMount(() => {
+  $effect(() => {
+    const hash = blob.hash;
+    if (!hash) {
+      url = null;
+      return;
+    }
     let live = true;
-    thumbFor(blob.hash).then((value) => {
+    thumbFor(hash).then((value) => {
       if (live) url = value;
     });
     return () => {

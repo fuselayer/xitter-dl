@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
-use super::{build_body, parse_answer, Outcome, Plan, ProviderConfig};
+use super::{build_body_with, parse_answer, Outcome, Plan, ProviderConfig};
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -97,6 +97,18 @@ impl Client {
         &self.config
     }
 
+    fn sleep_interruptible(&self, mut total: Duration) -> bool {
+        while !total.is_zero() {
+            if self.stopped() {
+                return false;
+            }
+            let slice = total.min(Duration::from_millis(50));
+            std::thread::sleep(slice);
+            total -= slice;
+        }
+        !self.stopped()
+    }
+
     /// Hold every worker to one request per the configured interval.
     ///
     /// The lock is held across the sleep on purpose: this is a queue of one,
@@ -105,16 +117,11 @@ impl Client {
     fn pace(&self) -> bool {
         let mut last = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = *last {
-            let mut wait = self.interval.saturating_sub(previous.elapsed());
+            let wait = self.interval.saturating_sub(previous.elapsed());
             // In slices, so Stop lands while the queue is waiting rather than
             // after the whole minute has been served.
-            while !wait.is_zero() {
-                if self.stopped() {
-                    return false;
-                }
-                let slice = wait.min(Duration::from_millis(50));
-                std::thread::sleep(slice);
-                wait -= slice;
+            if !self.sleep_interruptible(wait) {
+                return false;
             }
         }
         if self.stopped() {
@@ -135,12 +142,23 @@ impl Client {
         criteria: &BTreeMap<String, String>,
         image: Option<(&str, &[u8])>,
     ) -> Result<Outcome> {
+        self.classify_with_unsorted(plan, criteria, image, Some("Unsorted"))
+    }
+
+    /// As [`Self::classify`], naming the fallback folder to mention in the prompt.
+    pub fn classify_with_unsorted(
+        &self,
+        plan: &Plan,
+        criteria: &BTreeMap<String, String>,
+        image: Option<(&str, &[u8])>,
+        unsorted_label: Option<&str>,
+    ) -> Result<Outcome> {
         let encoded = image.map(|(format, bytes)| (format, crate::media::base64_encode(bytes)));
         let asset = match (&encoded, plan) {
             (Some((format, data)), Plan::Image { .. }) => Some((*format, data.as_str())),
             _ => None,
         };
-        let body = build_body(&self.config.model, plan, criteria, asset);
+        let body = build_body_with(&self.config.model, plan, criteria, asset, unsorted_label);
         let payload = serde_json::to_string(&body)?;
 
         let mut attempt = 0;
@@ -154,8 +172,12 @@ impl Client {
                             "{message} (gave up after {attempt} attempts)"
                         )));
                     }
-                    let pause = wait.unwrap_or_else(|| Duration::from_millis(800 << attempt)).min(MAX_WAIT);
-                    std::thread::sleep(pause);
+                    let pause = wait
+                        .unwrap_or_else(|| Duration::from_millis(800 << attempt))
+                        .min(MAX_WAIT);
+                    if !self.sleep_interruptible(pause) {
+                        return Err(Error::Invalid("stopped".into()));
+                    }
                 }
                 Err(Failure::RateLimited { message, wait }) => {
                     // One short retry, then hand it up: the run pauses at the
@@ -164,10 +186,17 @@ impl Client {
                     if attempt >= 2 {
                         return Err(Error::RateLimited(message));
                     }
-                    let pause = wait.unwrap_or(Duration::from_millis(900));
-                    std::thread::sleep(pause.min(RATE_WAIT));
+                    let pause = wait.unwrap_or(Duration::from_millis(900)).min(RATE_WAIT);
+                    if !self.sleep_interruptible(pause) {
+                        return Err(Error::Invalid("stopped".into()));
+                    }
                 }
-                Err(Failure::Fatal(message)) => return Err(Error::Network(message)),
+                Err(Failure::Fatal(message)) => {
+                    if self.stopped() {
+                        return Err(Error::Invalid("stopped".into()));
+                    }
+                    return Err(Error::ProviderFatal(message));
+                }
             }
         }
     }
@@ -212,7 +241,7 @@ impl Client {
                     }
                     std::thread::sleep(wait.unwrap_or(Duration::from_millis(900)).min(RATE_WAIT));
                 }
-                Err(Failure::Fatal(message)) => return Err(Error::Network(message)),
+                Err(Failure::Fatal(message)) => return Err(Error::ProviderFatal(message)),
             }
         };
         let yes = value

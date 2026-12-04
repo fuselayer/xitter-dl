@@ -108,7 +108,7 @@
     display: block;
     border: none;
     background: none;
-    width: fit-content;
+    width: 100%;
   }
 
   .media.two,
@@ -135,6 +135,7 @@
   }
 
   .media.one .cell {
+    width: 100%;
     border-radius: 16px;
     border: 1px solid var(--border);
     background: var(--bg-elevated);

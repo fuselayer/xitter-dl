@@ -260,6 +260,8 @@ export interface RunReport {
   considered: number;
   filed: number;
   failed: number;
+  unsorted: number;
+  rateLimited: boolean;
   inputTokens: number;
   outputTokens: number;
   model: string;

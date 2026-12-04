@@ -25,6 +25,7 @@
    * A move that would put a folder inside itself is refused by the backend,
    * which is where the cycle check lives; this side just shows the error.
    */
+  import { untrack } from 'svelte';
   import type { Category, ClassifyProgress, InferenceView } from './types';
   import * as api from './api';
 
@@ -41,11 +42,13 @@
     revision: number;
     /** Fired after any edit, so the strip at the top of the feed re-reads. */
     onchanged: () => void;
+    /** Fired after "Unsort everything" clears filings so the feed reloads. */
+    onreset?: () => void;
     /** The strip's `+`: opens this panel's form instead of a second one. */
     addRequest: number;
   }
 
-  let { active, total, onpick, onsettings, revision, onchanged, addRequest }: Props = $props();
+  let { active, total, onpick, onsettings, revision, onchanged, onreset, addRequest }: Props = $props();
 
   let cats = $state<Category[]>([]);
   let error = $state<string | null>(null);
@@ -116,10 +119,6 @@
       .catch(fail);
   }
 
-  $effect(() => {
-    reload();
-  });
-
   // ── classifier ────────────────────────────────────────────────────────────
   //
   // The run lives in the backend; this panel only starts it and draws what
@@ -132,6 +131,7 @@
   let stopping = $state(false);
   /** First click arms, second click deletes — the same two-click shape as a folder delete. */
   let clearArmed = $state(false);
+  let clearTimer: ReturnType<typeof setTimeout> | undefined;
   let clearing = $state(false);
   let progress = $state<ClassifyProgress | null>(null);
   let note = $state<string | null>(null);
@@ -153,16 +153,21 @@
   }
 
   $effect(() => {
-    // Reading `revision` here is the point: saving a key in Settings has to
-    // flip this panel's button from "add a key" to "file N posts".
+    // Reading `revision` here is the point: saving a key in Settings or filing
+    // a post in TagModal refreshes both the classifier counts and the folder list.
+    // `apply` (not `mutated`) avoids bouncing `onchanged()` back into a loop.
     void revision;
     void loadInference();
+    void api.categoriesList().then(apply).catch(fail);
   });
 
   // The strip's `+` and this panel's `+` are one form, so a folder created from
   // the top of the feed is created where the open folder says it should be.
+  let seenAddRequest = 0;
   $effect(() => {
-    if (addRequest > 0) startCreate();
+    if (addRequest === seenAddRequest) return;
+    seenAddRequest = addRequest;
+    untrack(() => startCreate());
   });
 
   $effect(() => {
@@ -197,6 +202,7 @@
       }),
     ];
     return () => {
+      clearTimeout(clearTimer);
       for (const stop of stops) void stop.then((off) => off());
     };
   });
@@ -207,7 +213,7 @@
     // Optimistic, because the command now returns as soon as the work is on a
     // thread. Waiting for the reply to show a spinner was how a run that never
     // started looked exactly like a button that did nothing.
-    const sending = force ? (infer?.status.pending ?? 0) : take;
+    const sending = force ? (infer?.status.total ?? 0) : take;
     running = true;
     progress = { done: 0, considered: sending, failed: 0 };
     try {
@@ -258,15 +264,18 @@
   async function unsortAll() {
     if (!clearArmed) {
       clearArmed = true;
-      setTimeout(() => (clearArmed = false), 4000);
+      clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => (clearArmed = false), 4000);
       return;
     }
     clearArmed = false;
+    clearTimeout(clearTimer);
     clearing = true;
     try {
       infer = await api.classifyReset();
       note = 'Every post is unsorted. The folders are untouched.';
       reload();
+      onreset?.();
     } catch (e) {
       note = String(e);
     } finally {
@@ -332,6 +341,7 @@
       mutated(await api.categoryCreate(creating ?? null, label));
       creating = undefined;
       draft = '';
+      void loadInference();
     } catch (e) {
       fail(e);
     }
@@ -347,14 +357,17 @@
 
   async function submitEdit() {
     if (!editing) return;
+    const targetId = editing;
     const label = editLabel.trim();
     if (!label) {
       editing = undefined;
       return;
     }
     try {
-      mutated(await api.categoryUpdate(editing, label, editCriteria));
+      mutated(await api.categoryUpdate(targetId, label, editCriteria));
       editing = undefined;
+      if (active === targetId) onpick(targetId, label);
+      void loadInference();
     } catch (e) {
       fail(e);
     }
@@ -367,8 +380,10 @@
     }
     confirmDelete = null;
     try {
-      mutated(await api.categoryDelete(id));
-      if (active === id) onpick(null, null);
+      const next = await api.categoryDelete(id);
+      mutated(next);
+      if (active && !next.some((c) => c.id === active)) onpick(null, null);
+      void loadInference();
     } catch (e) {
       fail(e);
     }
@@ -449,7 +464,7 @@
     const panel = panelEl.getBoundingClientRect();
     const boxes: Box[] = [];
     for (const [key, el] of Object.entries(rowEl)) {
-      if (key === id) continue;
+      if (key === id || !el || !el.isConnected) continue;
       const r = el.getBoundingClientRect();
       boxes.push({ id: key, top: r.top, left: r.left, width: r.width, height: r.height });
     }
@@ -500,7 +515,10 @@
 
     void api
       .categoryMove(moved.id, parent, position)
-      .then(mutated)
+      .then((next) => {
+        mutated(next);
+        void loadInference();
+      })
       .catch(fail);
   }
 
@@ -510,7 +528,14 @@
     const id = drag.id;
     drag = null;
     hover = null;
-    void api.categoryMove(id, null, null).then(mutated).catch(fail);
+    setTimeout(() => (suppressClick = false), 250);
+    void api
+      .categoryMove(id, null, null)
+      .then((next) => {
+        mutated(next);
+        void loadInference();
+      })
+      .catch(fail);
   }
 
   /** Where to draw the "insert here" line, if the drop is a reorder. */
@@ -572,7 +597,12 @@
       role="button"
       tabindex="0"
       onclick={() => pick(null)}
-      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && pick(null)}
+      onkeydown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          pick(null);
+        }
+      }}
     >
       <span class="name">All bookmarks</span>
       <span class="n">{total}</span>
@@ -622,7 +652,10 @@
           onclick={() => pick(r.cat.id, r.cat.label)}
           ondblclick={() => startEdit(r.cat)}
           onkeydown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') pick(r.cat.id, r.cat.label);
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              pick(r.cat.id, r.cat.label);
+            }
             if (e.key === 'F2') startEdit(r.cat);
             if (e.key === 'Delete') void remove(r.cat.id);
           }}

@@ -103,9 +103,18 @@
     testError = null;
   }
 
-  async function save() {
-    if (busy) return;
-    busy = true;
+  const dirty = $derived(
+    !view ||
+      providerId !== view.provider.id ||
+      baseUrl !== view.provider.baseUrl ||
+      model !== view.provider.model ||
+      rpm !== view.provider.requestsPerMinute ||
+      sendImages !== view.sendImages ||
+      Boolean(keyDraft.trim()) ||
+      clearKey,
+  );
+
+  async function persist(): Promise<boolean> {
     error = null;
     try {
       const key = clearKey ? '' : keyDraft.trim() ? keyDraft.trim() : null;
@@ -115,8 +124,18 @@
       keyDraft = '';
       clearKey = false;
       onsaved(next);
+      return true;
     } catch (e) {
       error = String(e);
+      return false;
+    }
+  }
+
+  async function save() {
+    if (busy) return;
+    busy = true;
+    try {
+      await persist();
     } finally {
       busy = false;
     }
@@ -129,9 +148,12 @@
     testError = null;
     error = null;
     try {
-      // Test what is *saved*: typing a key and pressing Test without saving
-      // would test the previous key and report a false failure.
-      if (keyDraft.trim() || clearKey) await save();
+      // Test what is *saved*: typing a key or switching provider and pressing
+      // Test without saving would test the previous settings instead.
+      if (dirty) {
+        const saved = await persist();
+        if (!saved) return;
+      }
       test = await api.inferenceTest();
     } catch (e) {
       testError = String(e);
@@ -247,7 +269,7 @@
         {/if}
 
         <footer>
-          <button class="ghost" onclick={runTest} disabled={busy || (!keyInfo.hasKey && !keyDraft.trim())}>
+          <button class="ghost" onclick={runTest} disabled={busy || ((!keyInfo.hasKey || clearKey) && !keyDraft.trim())}>
             Test
           </button>
           <span class="spacer"></span>

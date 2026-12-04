@@ -574,3 +574,10 @@ test('drops a preview that comes back as an error page', async () => {
     'an HTML body is not a thumbnail'
   );
 });
+
+test('header @version matches CFG.scriptVersion', () => {
+  const headerVersion = SCRIPT.match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
+  const cfgVersion = SCRIPT.match(/scriptVersion:\s*'([^']+)'/)?.[1];
+  assert.ok(headerVersion, 'expected @version in userscript header');
+  assert.equal(cfgVersion, headerVersion, 'CFG.scriptVersion drifted from @version');
+});

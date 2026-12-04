@@ -147,11 +147,21 @@
     }
   }
 
+  function onWindowKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    }
+  }
+
   const filing = $derived(post.filed);
   const excerpt = $derived(
     post.text.replace(/\s+/g, ' ').trim().slice(0, 96) || 'this post',
   );
 </script>
+
+<svelte:window onkeydown={onWindowKey} />
 
 <div class="backdrop">
   <!-- A real button under the panel: clicking outside closes, and a screen

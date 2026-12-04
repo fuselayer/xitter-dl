@@ -399,7 +399,9 @@ fn parse_card(v: &Value) -> Option<Card> {
     .find_map(|k| image_at(k));
 
     let card = Card {
-        name: s(card, "/name").map(str::to_owned),
+        name: s(card, "/legacy/name")
+            .or_else(|| s(card, "/name"))
+            .map(str::to_owned),
         title: string_at("title"),
         description: string_at("description"),
         url: string_at("card_url")
@@ -557,6 +559,22 @@ mod tests {
         assert_eq!(c.image_url.as_deref(), Some("https://pbs.twimg.com/c.jpg"));
         assert_eq!(c.domain.as_deref(), Some("example.com")); // www. stripped
         assert_eq!(c.image_width, Some(800));
+    }
+
+    #[test]
+    fn reads_card_name_from_legacy_when_top_level_is_absent() {
+        let mut v = minimal_tweet();
+        v["card"] = json!({
+            "legacy": {
+                "name": "summary_large_image",
+                "binding_values": [
+                    { "key": "title", "value": { "string_value": "Legacy Card" } }
+                ]
+            }
+        });
+        let c = parse_tweet_result(&v).unwrap().card.unwrap();
+        assert_eq!(c.name.as_deref(), Some("summary_large_image"));
+        assert_eq!(c.title.as_deref(), Some("Legacy Card"));
     }
 
     #[test]

@@ -96,30 +96,44 @@
   });
 
   // ── data ─────────────────────────────────────────────────────────────────
+  let feedGen = 0;
+  let searchGen = 0;
+
   /** Open a folder: it is a different query, and search does not apply to it. */
   function pickCategory(id: string | null, label: string | null) {
+    if (id !== activeCategory) {
+      posts = [];
+      complete = false;
+    }
     activeCategory = id;
     activeLabel = label;
     if (query) query = '';
     hits = null;
-    // The effect above notices `activeCategory`; calling refresh here as well
+    // The effect below notices `activeCategory`; calling refresh here as well
     // would run two reads of the same list.
   }
 
-  async function refresh() {
+  async function refresh(reset = false) {
+    const gen = ++feedGen;
+    const cat = activeCategory;
     // Only a window with nothing on screen gets the skeleton. A live capture
     // arrives while you are reading, and swapping the feed for placeholder
     // tiles on every batch reads as the app going black and redrawing.
-    if (list.length === 0) loading = true;
+    if (reset || list.length === 0) loading = true;
     error = null;
     try {
       if (api.isTauri()) {
         // Keep whatever has been scrolled into view: a capture arriving must
         // not collapse a 240-row feed back to the first 60 under the reader.
-        const want = Math.max(PAGE, posts.length);
-        posts = await api.listBookmarks(want, 0, activeCategory);
-        complete = posts.length < want;
-        libraryStats = await api.stats();
+        const want = reset ? PAGE : Math.max(PAGE, posts.length);
+        const [nextPosts, nextStats] = await Promise.all([
+          api.listBookmarks(want, 0, cat),
+          api.stats(),
+        ]);
+        if (gen !== feedGen) return;
+        posts = nextPosts;
+        complete = nextPosts.length < want;
+        libraryStats = nextStats;
       } else {
         error =
           'Not running inside the app shell. Start it with `pnpm tauri dev` — ' +
@@ -127,9 +141,9 @@
           'Rust model stays the single source of truth.';
       }
     } catch (e) {
-      error = String(e);
+      if (gen === feedGen) error = String(e);
     } finally {
-      loading = false;
+      if (gen === feedGen) loading = false;
     }
   }
 
@@ -143,7 +157,7 @@
   function maybeTag(event: MouseEvent, post: PostView) {
     if (!(event.ctrlKey || event.metaKey)) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('a, button, input, textarea, video, audio')) return;
+    if (target?.closest('a, button, input, textarea, video, audio, [role="link"]')) return;
     event.preventDefault();
     tagging = post;
   }
@@ -171,16 +185,19 @@
   /** The next window, appended. Called by the sentinel and by "Load more". */
   async function more() {
     if (!api.isTauri() || complete || loadingMore || hits !== null) return;
+    const gen = feedGen;
+    const cat = activeCategory;
     loadingMore = true;
     try {
-      const next = await api.listBookmarks(PAGE, posts.length, activeCategory);
+      const next = await api.listBookmarks(PAGE, posts.length, cat);
+      if (gen !== feedGen) return;
       if (next.length < PAGE) complete = true;
       // A capture landing between two pages shifts the offset by one; keyed
       // rows make a repeat harmless, a duplicate is not.
       const seen = new Set(posts.map((p) => p.id));
       posts = posts.concat(next.filter((p) => !seen.has(p.id)));
     } catch (e) {
-      error = String(e);
+      if (gen === feedGen) error = String(e);
     } finally {
       loadingMore = false;
     }
@@ -213,7 +230,7 @@
   // untracked leaves one dependency: the folder.
   $effect(() => {
     void activeCategory;
-    untrack(() => void refresh());
+    untrack(() => void refresh(true));
   });
 
   // A batch names the posts it touched, so the feed re-reads those rows
@@ -251,13 +268,20 @@
   onMount(() => {
     // A finished run changes both the folder counts and, when a folder is
     // open, which posts the feed should show.
+    let alive = true;
     let offClassify: (() => void) | undefined;
-    void api.onClassifyDone(() => {
-      void refresh();
-    }).then((off) => (offClassify = off));
+    void api
+      .onClassifyDone(() => {
+        if (!alive) return;
+        void refresh();
+      })
+      .then((off) => {
+        if (alive) offClassify = off;
+        else off();
+      })
+      .catch(() => {});
 
     let off: (() => void) | undefined;
-    let alive = true;
     void api
       .onBridgeEvent((event) => {
         if (!alive) return;
@@ -281,6 +305,7 @@
       });
     return () => {
       alive = false;
+      offClassify?.();
       off?.();
     };
   });
@@ -290,6 +315,7 @@
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const q = query.trim();
+    const gen = ++searchGen;
     clearTimeout(searchTimer);
     if (!q) {
       hits = null;
@@ -297,9 +323,10 @@
     }
     searchTimer = setTimeout(async () => {
       try {
-        hits = await api.search(q, 200);
+        const res = await api.search(q, 200);
+        if (gen === searchGen) hits = res;
       } catch (e) {
-        error = String(e);
+        if (gen === searchGen) error = String(e);
       }
     }, 150);
     return () => clearTimeout(searchTimer);
@@ -338,6 +365,7 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    if (showSettings || tagging) return;
     if (event.key === 'Escape') {
       if (showImport) showImport = false;
       else if (query) query = '';
@@ -431,7 +459,7 @@
           {#if query}
             {list.length} result{list.length === 1 ? '' : 's'} for “{query}”
           {:else if activeCategory}
-            {list.length}{list.length === 500 ? '+' : ''} in this folder
+            {list.length}{!complete ? '+' : ''} in this folder
           {:else if libraryStats}
             {formatCount(libraryStats.bookmarks)} bookmark{libraryStats.bookmarks === 1 ? '' : 's'}
             {#if libraryStats.removed > 0}
@@ -489,7 +517,7 @@
               right — the whole library, or a capped run to see what it does first.
             </p>
             <div class="empty-actions">
-              <button class="ghost" onclick={() => (activeCategory = null)}>
+              <button class="ghost" onclick={() => pickCategory(null, null)}>
                 Show all bookmarks
               </button>
             </div>
@@ -606,6 +634,7 @@
           onsettings={() => (showSettings = true)}
           revision={inferenceRevision}
           onchanged={() => (categoriesRevision += 1)}
+          onreset={() => void refresh(true)}
           addRequest={addFolderSignal}
         />
 
@@ -851,7 +880,7 @@
     color: var(--text-primary);
   }
 
-  .hairline {
+  .listhead {
     padding: 8px 16px 10px;
   }
 

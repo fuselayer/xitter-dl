@@ -101,7 +101,13 @@
             .catch(() => {});
         } else if (event.type === 'captured') {
           now = Math.floor(Date.now() / 1000);
-          if (info) info = { ...info, lastCaptureAt: now };
+          if (info) {
+            info = {
+              ...info,
+              lastCaptureAt: now,
+              scriptVersion: event.scriptVersion ?? info.scriptVersion,
+            };
+          }
         }
       })
       .then((f) => {
@@ -120,13 +126,18 @@
     };
   });
 
+  let opening = false;
   async function openCode() {
+    if (opening) return;
+    opening = true;
     showCode = true;
     error = null;
     try {
       apply(await api.pairingShow());
     } catch (e) {
       error = String(e);
+    } finally {
+      opening = false;
     }
   }
 

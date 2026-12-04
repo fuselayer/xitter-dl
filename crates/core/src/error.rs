@@ -61,6 +61,12 @@ pub enum Error {
     /// frozen window.
     #[error("{0}")]
     RateLimited(String),
+
+    /// A non-retryable provider failure (invalid key, unknown model, missing
+    /// payment, or an unparseable response). A run aborts immediately instead
+    /// of trying every remaining post in the wave.
+    #[error("{0}")]
+    ProviderFatal(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
