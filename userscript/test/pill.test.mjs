@@ -178,6 +178,7 @@ function boot({ firefox = false, exported = false, stored = {}, path = '/i/bookm
             clone.exported = true;
             return clone;
           },
+          cloneInto: (obj, _target) => ({ ...obj, __cloned: true }),
         }
       : {}),
     console: {
@@ -518,4 +519,134 @@ test('waiting for <body> gives up instead of polling forever', () => {
 
   assert.ok(poll.cleared, 'the poll must stop on its own, not run for the life of the tab');
   assert.ok(poll.runs <= 60, `the poll ran ${poll.runs} times; it is supposed to be bounded`);
+});
+
+test('Firefox Xray boundary: hooks avoid page fn.apply, export callbacks, and clone attachShadow opts', async () => {
+  const dom = makeDom();
+  const warnings = [];
+  const errors = [];
+  const values = new Map();
+
+  // Simulate Firefox Xray compartment enforcement:
+  // 1) Calling page `fn.apply(this, sandboxArguments)` throws `Permission denied to access property "length"`.
+  // 2) Passing non-exported callbacks into page Promise `.then()` or `xhr.addEventListener` throws `Permission denied to access object`.
+  // 3) Passing non-cloned options into `unsafeWindow.document` `attachShadow` throws `Permission denied to access property "clonable"`.
+  const wrapPageFn = (impl) => {
+    const fn = function (...args) {
+      return impl.apply(this, args);
+    };
+    fn.apply = () => {
+      throw new Error('Permission denied to access property "length"');
+    };
+    return fn;
+  };
+
+  const makeXrayPromise = (val) => ({
+    then(onFulfilled, onRejected) {
+      if (typeof onFulfilled === 'function' && !onFulfilled.exported) {
+        throw new Error('Permission denied to access object');
+      }
+      if (typeof onRejected === 'function' && !onRejected.exported) {
+        throw new Error('Permission denied to access object');
+      }
+      if (typeof onFulfilled === 'function') {
+        Promise.resolve(val).then(onFulfilled);
+      }
+      return makeXrayPromise(val);
+    },
+  });
+
+  const fakePageResponse = {
+    ok: true,
+    clone() {
+      return {
+        text() {
+          return makeXrayPromise('{"data":{"tweetResult":{"result":{"__typename":"Tweet","rest_id":"1","legacy":{"id_str":"1","full_text":"hi"}}}}}');
+        },
+      };
+    },
+  };
+
+  const pageFetch = wrapPageFn(() => makeXrayPromise(fakePageResponse));
+  const xhrOpen = wrapPageFn(function () {});
+  const xhrSend = wrapPageFn(function () {});
+
+  // Raw page document refuses un-cloned shadow options; sandbox document allows normal Xray calls.
+  const pageDocument = {
+    documentElement: dom.documentElement,
+    body: dom.body,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement(tag) {
+      const el = dom.doc.createElement(tag);
+      const rawAttach = el.attachShadow.bind(el);
+      el.attachShadow = (opts) => {
+        if (!opts || !opts.__cloned) {
+          throw new Error('Permission denied to access property "clonable"');
+        }
+        return rawAttach(opts);
+      };
+      return el;
+    },
+  };
+
+  const win = {
+    crypto: { getRandomValues: (a) => a },
+    navigator: { userAgent: FIREFOX_UA },
+    location: { pathname: '/someone/status/1234567890123456789' },
+    document: pageDocument,
+    fetch: pageFetch,
+    XMLHttpRequest: function () {
+      this.status = 200;
+      this.responseType = 'text';
+      this.responseText = '{}';
+      this.addEventListener = (_type, listener) => {
+        if (!listener || !listener.exported) {
+          throw new Error('Permission denied to access object');
+        }
+      };
+    },
+  };
+  win.XMLHttpRequest.prototype = { open: xhrOpen, send: xhrSend };
+
+  const ctx = vm.createContext({
+    unsafeWindow: win,
+    location: win.location,
+    document: dom.doc,
+    GM_getValue: (k, d) => (values.has(k) ? values.get(k) : d),
+    GM_setValue: (k, v) => void values.set(k, v),
+    GM_xmlhttpRequest() {},
+    GM_registerMenuCommand() {},
+    exportFunction: (fn) => {
+      const clone = function (...args) {
+        return fn.apply(this, args);
+      };
+      clone.exported = true;
+      return clone;
+    },
+    cloneInto: (obj) => ({ ...obj, __cloned: true }),
+    console: {
+      info() {},
+      warn: (...a) => warnings.push(a.join(' ')),
+      log() {},
+      error: (...a) => errors.push(a.join(' ')),
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    URL,
+  });
+
+  vm.runInContext(SCRIPT, ctx);
+
+  // Trigger fetch & XHR on a status route (this exact combination hung Firefox in v0.4.8).
+  win.fetch('https://x.com/i/api/graphql/AAA111/TweetDetail?variables=%7B%7D');
+  const xhr = new win.XMLHttpRequest();
+  xhr.open('GET', 'https://x.com/i/api/graphql/AAA111/TweetDetail?variables=%7B%7D');
+  xhr.send();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(errors.length, 0, `unexpected Firefox errors: ${errors.join(' | ')}`);
+  assert.equal(dom.body.childNodes.length, 1, 'pill should build cleanly without clonable error');
 });

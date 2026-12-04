@@ -630,7 +630,7 @@ test('paired browser pings /v1/status on boot with X-Xdl-Version', async () => {
         } else if (opts.url.includes('/v1/status')) {
           opts.onload({
             status: 200,
-            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.8' }),
+            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.9' }),
           });
         } else {
           opts.onload({ status: 404, responseText: '{}' });

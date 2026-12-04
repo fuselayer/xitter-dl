@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.8
+// @version      0.4.9
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -64,7 +64,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.8',
+    scriptVersion: '0.4.9',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -223,6 +223,39 @@
       return fn;
     }
   }
+
+  /** Clone a plain options object into the page compartment when on Firefox. */
+  function toPageObj(obj) {
+    try {
+      return typeof cloneInto === 'function' ? cloneInto(obj, W) : obj;
+    } catch (_) {
+      return obj;
+    }
+  }
+
+  /**
+   * Call a page function using the sandbox's own `Reflect.apply` / `Function.prototype.apply`
+   * so `args.length` is read inside this compartment rather than throwing Xray
+   * `Permission denied to access property "length"` on Firefox.
+   */
+  function callOriginal(fn, thisArg, args) {
+    if (typeof Reflect === 'object' && typeof Reflect.apply === 'function') {
+      return Reflect.apply(fn, thisArg, args);
+    }
+    return Function.prototype.apply.call(fn, thisArg, args);
+  }
+
+  /** Prefer the sandbox's Xray-wrapped `document` over raw `unsafeWindow.document`. */
+  function pageDoc() {
+    try {
+      if (typeof document !== 'undefined' && document && typeof document.createElement === 'function') {
+        return document;
+      }
+    } catch (_) {}
+    return W.document;
+  }
+
+  const noop = intoPage(function () {});
 
   // ── storage (GM_* with a graceful fallback) ────────────────────────────────
   //
@@ -456,7 +489,10 @@
   function urlOf(input) {
     try {
       if (typeof input === 'string') return input;
-      if (input instanceof URL) return input.href;
+      if ((typeof URL === 'function' && input instanceof URL) ||
+          (typeof W.URL === 'function' && input instanceof W.URL)) {
+        return input.href;
+      }
       if (input && typeof input.url === 'string') return input.url;
     } catch (_) {
       /* fall through */
@@ -986,26 +1022,27 @@
       // `intoPage` matters more here than anywhere else: if the page cannot
       // call this, x.com cannot make a single request.
       W.fetch = intoPage(function (input, init) {
-        const promise = original.apply(this, arguments);
+        const promise = callOriginal(original, this, arguments);
         try {
           const url = urlOf(input);
           if (noteRequest(url)) {
-            promise
-              .then(function (response) {
+            promise.then(
+              intoPage(function (response) {
                 try {
                   if (!response || !response.ok) return;
                   // clone() FIRST, so the page's own consumer still gets a
                   // readable body. Reading the original would break x.com.
                   const copy = response.clone();
-                  copy
-                    .text()
-                    .then(function (t) {
+                  copy.text().then(
+                    intoPage(function (t) {
                       onBody(url, t, 'fetch');
-                    })
-                    .catch(function () {});
+                    }),
+                    noop
+                  );
                 } catch (_) {}
-              })
-              .catch(function () {});
+              }),
+              noop
+            );
           }
         } catch (_) {}
         return promise;
@@ -1017,6 +1054,8 @@
       loudly('could not hook fetch', e);
     }
   }
+
+  const xhrUrls = typeof WeakMap === 'function' ? new WeakMap() : null;
 
   function hookXhr() {
     try {
@@ -1031,30 +1070,34 @@
 
       proto.open = intoPage(function (method, url) {
         try {
-          this.__xdlUrl = url;
+          if (xhrUrls) xhrUrls.set(this, url);
+          else this.__xdlUrl = url;
           noteRequest(url);
         } catch (_) {}
-        return originalOpen.apply(this, arguments);
+        return callOriginal(originalOpen, this, arguments);
       });
 
       proto.send = intoPage(function () {
         try {
           const self = this;
-          self.addEventListener('load', function () {
-            try {
-              if (self.status < 200 || self.status >= 300) return;
-              const url = self.__xdlUrl || '';
-              if (!isCapturedOperation(url)) return;
-              // responseText throws for arraybuffer/blob response types.
-              const type = self.responseType;
-              if (type && type !== 'text' && type !== 'json') return;
-              const text =
-                type === 'json' ? JSON.stringify(self.response) : self.responseText;
-              onBody(url, text, 'xhr');
-            } catch (_) {}
-          });
+          self.addEventListener(
+            'load',
+            intoPage(function () {
+              try {
+                if (self.status < 200 || self.status >= 300) return;
+                const url = (xhrUrls ? xhrUrls.get(self) : self.__xdlUrl) || '';
+                if (!isCapturedOperation(url)) return;
+                // responseText throws for arraybuffer/blob response types.
+                const type = self.responseType;
+                if (type && type !== 'text' && type !== 'json') return;
+                const text =
+                  type === 'json' ? JSON.stringify(self.response) : self.responseText;
+                onBody(url, text, 'xhr');
+              } catch (_) {}
+            })
+          );
         } catch (_) {}
-        return originalSend.apply(this, arguments);
+        return callOriginal(originalSend, this, arguments);
       });
     } catch (e) {
       loudly('could not hook XMLHttpRequest', e);
@@ -1237,7 +1280,11 @@
   function randomHex(bytes) {
     const a = new Uint8Array(bytes);
     try {
-      (W.crypto || window.crypto).getRandomValues(a);
+      const c =
+        (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function'
+          ? crypto
+          : W.crypto) || null;
+      if (c) c.getRandomValues(a);
     } catch (_) {
       for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
     }
@@ -1569,13 +1616,8 @@
   // lives.
   function host() {
     try {
-      const b = W.document && W.document.body;
-      if (b) return b;
-    } catch (e) {
-      loudly('could not read unsafeWindow.document.body', e);
-    }
-    try {
-      return document.body || null;
+      const d = pageDoc();
+      return (d && d.body) || null;
     } catch (e) {
       loudly('could not read document.body', e);
       return null;
@@ -1586,15 +1628,16 @@
     if (pillEl && pillEl.isConnected) return true;
     const parent = host();
     if (!parent) return false;
+    const D = pageDoc();
 
     try {
-      const wrap = W.document.createElement('div');
+      const wrap = D.createElement('div');
       wrap.id = CFG.uiAnchorId;
       // The anchor itself is zero-size; all visuals live inside the shadow root.
       wrap.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
-      shadow = wrap.attachShadow({ mode: 'open' });
+      shadow = wrap.attachShadow(toPageObj({ mode: 'open' }));
 
-      const style = W.document.createElement('style');
+      const style = D.createElement('style');
       style.textContent = `
         :host { all: initial; }
         * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -1640,14 +1683,14 @@
         .okline { color: #00ba7c; font-size: 12px; margin-top: 8px; }
       `;
 
-      pillEl = W.document.createElement('div');
+      pillEl = D.createElement('div');
       pillEl.className = 'pill';
       pillEl.addEventListener('click', () => {
         if (panelEl) panelEl.hidden = !panelEl.hidden;
         if (panelEl && !panelEl.hidden) refreshPairingHint();
       });
 
-      panelEl = W.document.createElement('div');
+      panelEl = D.createElement('div');
       panelEl.className = 'panel';
       panelEl.hidden = true;
 
@@ -1665,21 +1708,22 @@
 
   function refreshPairingHint() {
     if (!panelEl) return;
+    const D = pageDoc();
     const paired = !!store.get('secret', null);
     panelEl.innerHTML = '';
 
-    const h = W.document.createElement('h4');
+    const h = D.createElement('h4');
     h.textContent = paired ? 'Paired' : 'Pair with xitter-dl';
     panelEl.appendChild(h);
 
-    const p = W.document.createElement('p');
+    const p = D.createElement('p');
     p.textContent = paired
       ? 'Captures are being filed into your local library.'
       : 'Open the app, click Pair, and type the code it shows. You only do this once.';
     panelEl.appendChild(p);
 
     if (appScriptVersion && versionIsOlder(CFG.scriptVersion, appScriptVersion)) {
-      const upd = W.document.createElement('p');
+      const upd = D.createElement('p');
       upd.className = 'err';
       upd.textContent =
         'Update available: xitter-dl has v' +
@@ -1691,9 +1735,9 @@
     }
 
     if (!paired) {
-      const msg = W.document.createElement('div');
+      const msg = D.createElement('div');
 
-      const connectBtn = W.document.createElement('button');
+      const connectBtn = D.createElement('button');
       connectBtn.textContent = 'Connect to xitter-dl';
       connectBtn.type = 'button';
       connectBtn.style.cssText = 'width:100%;margin-bottom:8px;';
@@ -1714,14 +1758,14 @@
       });
       panelEl.appendChild(connectBtn);
 
-      const row = W.document.createElement('div');
+      const row = D.createElement('div');
       row.className = 'row';
-      const input = W.document.createElement('input');
+      const input = D.createElement('input');
       input.placeholder = 'ABCD-2345';
       input.maxLength = 12;
       input.autocomplete = 'off';
       input.spellcheck = false;
-      const button = W.document.createElement('button');
+      const button = D.createElement('button');
       button.textContent = 'Pair';
       // Explicit, because the default for a <button> is "submit". There is no
       // form here today, and this is what keeps that from mattering if one ever
@@ -1769,7 +1813,7 @@
       panelEl.appendChild(msg);
       setTimeout(() => input.focus(), 0);
     } else {
-      const un = W.document.createElement('button');
+      const un = D.createElement('button');
       un.textContent = 'Unpair this browser';
       un.type = 'button';
       un.addEventListener('click', () => {
@@ -1780,7 +1824,7 @@
       panelEl.appendChild(un);
     }
 
-    const stat = W.document.createElement('div');
+    const stat = D.createElement('div');
     stat.className = 'stat';
     // The path it is reading is part of the report, not an implementation
     // detail. "Waiting for bookmarks" while you are looking at the bookmarks
@@ -1804,7 +1848,7 @@
     // What the hooks saw, which is the only way to tell "the wrapper is not in
     // the chain" from "the wrapper is in the chain and the matcher is wrong"
     // without another round trip through the console.
-    const net = W.document.createElement('div');
+    const net = D.createElement('div');
     net.className = 'stat';
     net.textContent =
       seen.fetches +
@@ -1821,6 +1865,7 @@
 
   function render() {
     if (!ensureUi()) return;
+    const D = pageDoc();
     try {
       const dotClass =
         statusKind === 'ok' ? 'ok' : statusKind === 'needs-pairing' || statusKind === 'app-not-running'
@@ -1829,9 +1874,9 @@
           ? 'bad'
           : '';
       pillEl.innerHTML = '';
-      const dot = W.document.createElement('span');
+      const dot = D.createElement('span');
       dot.className = 'dot ' + dotClass;
-      const label = W.document.createElement('span');
+      const label = D.createElement('span');
       const updateTag =
         appScriptVersion && versionIsOlder(CFG.scriptVersion, appScriptVersion)
           ? ' \u00b7 update'
@@ -1945,9 +1990,10 @@
         if (routeIsActive() && store.get('secret', null)) void checkBridgeStatus();
       }, 60000);
       try {
-        W.document.addEventListener('visibilitychange', () => {
+        const D = pageDoc();
+        D.addEventListener('visibilitychange', () => {
           if (
-            W.document.visibilityState === 'visible' &&
+            D.visibilityState === 'visible' &&
             routeIsActive() &&
             store.get('secret', null)
           ) {
@@ -2030,9 +2076,10 @@
       }
     }, 250);
 
+    const D = pageDoc();
     const onReady = function () {
       try {
-        W.document.removeEventListener('DOMContentLoaded', onReady);
+        D.removeEventListener('DOMContentLoaded', onReady);
       } catch (_) {}
       if (ensureUi()) clearInterval(timer);
     };
@@ -2042,7 +2089,7 @@
     // refused: `Permission denied to access property "capture"`. That threw out
     // of `boot`, which is how a missing `<body>` turned into a boot failure.
     try {
-      W.document.addEventListener('DOMContentLoaded', onReady);
+      D.addEventListener('DOMContentLoaded', onReady);
     } catch (_) {}
   }
 

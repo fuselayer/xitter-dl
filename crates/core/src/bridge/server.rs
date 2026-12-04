@@ -36,7 +36,7 @@
 
 use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -186,18 +186,47 @@ impl Bridge {
         let install_gate = Arc::new(Mutex::new(ScriptInstallGate::new()));
         let thread_gate = Arc::clone(&install_gate);
 
+/// Cap concurrent worker threads on the loopback listener so a flood of
+/// speculative browser sockets cannot exhaust threads.
+const MAX_CONCURRENT_CONNS: usize = 32;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+        let ctx = Arc::new(Ctx { port, pairing, install_gate: thread_gate, ingest, notify });
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
         let thread = std::thread::Builder::new()
             .name("xdl-bridge".into())
             .spawn(move || {
-                let ctx = Ctx { port, pairing, install_gate: thread_gate, ingest, notify };
-                // Errors here are per-connection and already answered to the
-                // client. The loop itself only exits on shutdown.
+                // Handle each accepted socket on a bounded worker thread so
+                // idle speculative browser preconnects cannot stall Tampermonkey
+                // `/install/...` or `/v1/status` fetches behind head-of-line waits.
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if let Err(e) = serve_one(stream, &ctx) {
-                                // A client that vanishes mid-request is normal.
-                                let _ = e;
+                            if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                                let _ = serve_one(stream, &ctx);
+                                continue;
+                            }
+                            active_conns.fetch_add(1, Ordering::Relaxed);
+                            let ctx = Arc::clone(&ctx);
+                            let counter = Arc::clone(&active_conns);
+                            if std::thread::Builder::new()
+                                .name("xdl-bridge-conn".into())
+                                .spawn(move || {
+                                    let _guard = ConnGuard(counter);
+                                    if let Err(e) = serve_one(stream, &ctx) {
+                                        let _ = e;
+                                    }
+                                })
+                                .is_err()
+                            {
+                                active_conns.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1090,6 +1119,27 @@ mod tests {
             None,
         );
         assert_eq!(s_p3, 404);
+
+        b.stop();
+    }
+
+    #[test]
+    fn idle_preconnect_socket_does_not_block_concurrent_requests() {
+        let (mut b, _, _) = start_test_bridge();
+        // Open an idle speculative TCP socket and write nothing to it.
+        let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // A second request must still answer immediately instead of waiting for READ_TIMEOUT.
+        let start = std::time::Instant::now();
+        let (status, body) = get(b.port(), "/v1/hello?probe=concurrent", None);
+        assert_eq!(status, 200);
+        assert!(body.contains("concurrent"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "concurrent request stalled behind idle socket: {:?}",
+            start.elapsed()
+        );
 
         b.stop();
     }
