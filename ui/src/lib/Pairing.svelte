@@ -47,17 +47,19 @@
     info?.lastCaptureAt != null && now - info.lastCaptureAt < ACTIVE_WINDOW,
   );
   const paired = $derived(info?.paired ?? false);
+  const scriptUpToDate = $derived(!!info?.scriptVersion && !info.scriptUpdateAvailable);
   const ttlPct = $derived(
     codeTtl > 0 ? Math.max(0, Math.min(100, (secondsLeft / codeTtl) * 100)) : 0,
   );
 
-  /** "12s ago", "4m ago", "3h ago" — the shift from presence to history. */
+  /** "12s ago", "4m ago", "3h ago", "2d ago" — the shift from presence to history. */
   function ago(at: number | null): string {
     if (at == null) return 'never';
     const d = Math.max(0, now - at);
     if (d < 60) return `${d}s ago`;
     if (d < 3600) return `${Math.floor(d / 60)}m ago`;
-    return `${Math.floor(d / 3600)}h ago`;
+    if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+    return `${Math.floor(d / 86400)}d ago`;
   }
 
   function apply(next: api.PairingInfo) {
@@ -267,7 +269,11 @@
         Connected
       </p>
       <p class="meta">
-        {info.scriptVersion ? `userscript ${info.scriptVersion}` : (info.pairedLabel ?? 'a browser')}
+        {#if info.scriptVersion}
+          Userscript {info.scriptVersion}{scriptUpToDate ? ' · up to date' : ''}
+        {:else}
+          {info.pairedLabel ?? 'a browser'}
+        {/if}
         · {ago(info.lastCaptureAt)}
       </p>
     {:else if paired}
@@ -275,7 +281,9 @@
         <span class="dot warn"></span>
         No browser active
       </p>
-      <p class="meta">Paired {ago(info.pairedAt)} · nothing arriving</p>
+      <p class="meta">
+        Paired {ago(info.pairedAt)}{#if scriptUpToDate} · userscript {info.scriptVersion} up to date{/if}
+      </p>
     {:else}
       <p class="state">
         <span class="dot"></span>
@@ -324,7 +332,7 @@
       <p class="meta">Receiver {info.address}</p>
       <div class="row">
         <button class="ghost small" onclick={closeCode}>Done</button>
-        {#if !info.scriptUpdateAvailable}
+        {#if !scriptUpToDate && !info.scriptUpdateAvailable}
           <button class="ghost small" onclick={installScript}>
             Install userscript (v{info.bundledScriptVersion})
           </button>
@@ -333,8 +341,10 @@
     {:else if active}
       <div class="row">
         <button class="ghost small" onclick={openCode}>Add browser</button>
-        {#if !info.scriptUpdateAvailable}
-          <button class="ghost small" onclick={installScript}>Reinstall script</button>
+        {#if !scriptUpToDate && !info.scriptUpdateAvailable}
+          <button class="ghost small" onclick={installScript}>
+            Install userscript (v{info.bundledScriptVersion})
+          </button>
         {/if}
         <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
           {confirmUnpair ? 'Sure?' : 'Unpair'}
@@ -343,7 +353,7 @@
     {:else}
       <button class="primary wide" onclick={openCode}>Connect browser</button>
       <div class="row">
-        {#if !info.scriptUpdateAvailable}
+        {#if !scriptUpToDate && !info.scriptUpdateAvailable}
           <button class="ghost small" onclick={installScript}>
             Install userscript (v{info.bundledScriptVersion})
           </button>
@@ -431,6 +441,23 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
+  }
+  button.primary {
+    border: 0;
+    border-radius: 9999px;
+    background: var(--accent);
+    color: #fff;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+  button.primary:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
   button.primary.wide {
     width: 100%;

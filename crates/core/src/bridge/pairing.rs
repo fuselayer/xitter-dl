@@ -111,6 +111,10 @@ pub struct Pairing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_label: Option<String>,
 
+    /// Most recent userscript version seen over an authenticated endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_script_version: Option<String>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_at: Option<i64>,
 
@@ -132,6 +136,7 @@ impl Pairing {
             secret: random_hex(SECRET_BYTES)?,
             code: None,
             paired_label: None,
+            last_script_version: None,
             paired_at: None,
             failed_attempts: 0,
             locked_until: None,
@@ -272,11 +277,41 @@ impl Pairing {
         self.secret = random_hex(SECRET_BYTES)?;
         self.code = None;
         self.paired_label = None;
+        self.last_script_version = None;
         self.paired_at = None;
         self.failed_attempts = 0;
         self.locked_until = None;
         self.pending_pair = None;
         Ok(self.secret.clone())
+    }
+
+    /// Last known userscript version, falling back to a `"userscript X.Y.Z"`
+    /// pairing label for older state files.
+    pub fn effective_script_version(&self) -> Option<&str> {
+        if let Some(v) = self
+            .last_script_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(v);
+        }
+        self.paired_label
+            .as_deref()
+            .and_then(|l| l.strip_prefix("userscript "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Record a live script version seen on `/v1/status` or `/v1/capture`.
+    /// Returns `true` when the persisted value changed.
+    pub fn note_script_version(&mut self, version: &str) -> bool {
+        let trimmed = version.trim();
+        if trimmed.is_empty() || self.last_script_version.as_deref() == Some(trimmed) {
+            return false;
+        }
+        self.last_script_version = Some(trimmed.to_owned());
+        true
     }
 
     /// Initiate a one-click browser pairing request that waits for user
@@ -667,5 +702,29 @@ mod tests {
         let req3 = p.request_pair(None, 3000).unwrap();
         assert!(p.pending_request(3000 + CODE_TTL_SECS).is_none());
         assert_eq!(p.poll_request(&req3.id, 3000 + CODE_TTL_SECS), PollOutcome::NotFound);
+    }
+
+    #[test]
+    fn script_version_persists_falls_back_to_label_and_clears_on_revoke() {
+        let mut p = Pairing::generate().unwrap();
+        assert_eq!(p.effective_script_version(), None);
+
+        // Legacy pairing label fallback.
+        p.paired_label = Some("userscript 0.4.5".into());
+        assert_eq!(p.effective_script_version(), Some("0.4.5"));
+
+        // Note live version overrides legacy label and detects changes.
+        assert!(!p.note_script_version("   "));
+        assert!(p.note_script_version("0.4.7"));
+        assert!(!p.note_script_version("0.4.7"));
+        assert_eq!(p.effective_script_version(), Some("0.4.7"));
+
+        let json = p.to_json().unwrap();
+        let (mut loaded, _) = Pairing::load_or_generate(Some(&json)).unwrap();
+        assert_eq!(loaded.effective_script_version(), Some("0.4.7"));
+
+        loaded.revoke().unwrap();
+        assert_eq!(loaded.effective_script_version(), None);
+        assert!(loaded.last_script_version.is_none());
     }
 }

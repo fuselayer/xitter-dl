@@ -103,6 +103,7 @@ impl AppState {
             .unwrap_or(Path::new("."))
             .join("settings.json");
         let settings = settings::load(&settings_path);
+        let initial_version = pairing.effective_script_version().map(str::to_owned);
 
         Ok(Self {
             db_path,
@@ -111,7 +112,7 @@ impl AppState {
             pairing_path,
             port: AtomicU16::new(0),
             last_capture_at: Arc::new(AtomicI64::new(0)),
-            last_script_version: Arc::new(Mutex::new(None)),
+            last_script_version: Arc::new(Mutex::new(initial_version)),
             bridge: Mutex::new(None),
             settings: Arc::new(Mutex::new(settings)),
             settings_path,
@@ -919,6 +920,10 @@ fn pairing_revoke(state: State<'_, AppState>) -> Result<PairingInfo, String> {
         p.revoke().map_err(err)?;
         persist_pairing(state.pairing_path(), &p);
     }
+    state.last_capture_at.store(0, Ordering::Relaxed);
+    if let Ok(mut slot) = state.last_script_version.lock() {
+        *slot = None;
+    }
     snapshot(&state)
 }
 
@@ -994,6 +999,11 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
             BridgeEvent::Paired { .. } => {
                 last_capture.store(xdl_core::now(), Ordering::Relaxed);
                 if let Ok(p) = pairing.lock() {
+                    if let Some(v) = p.effective_script_version() {
+                        if let Ok(mut slot) = last_version.lock() {
+                            *slot = Some(v.to_owned());
+                        }
+                    }
                     persist_pairing(&pairing_path, &p);
                 }
             }
@@ -1002,6 +1012,11 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
                 if let Some(v) = script_version {
                     if let Ok(mut slot) = last_version.lock() {
                         *slot = Some(v.clone());
+                    }
+                    if let Ok(mut p) = pairing.lock() {
+                        if p.note_script_version(v) {
+                            persist_pairing(&pairing_path, &p);
+                        }
                     }
                 }
             }
@@ -1013,6 +1028,11 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
                 if let Some(v) = &report.script_version {
                     if let Ok(mut slot) = last_version.lock() {
                         *slot = Some(v.clone());
+                    }
+                    if let Ok(mut p) = pairing.lock() {
+                        if p.note_script_version(v) {
+                            persist_pairing(&pairing_path, &p);
+                        }
                     }
                 }
             }

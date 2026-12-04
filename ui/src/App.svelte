@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { UNFILED_FILTER, type LibraryStats, type PostView, type SearchHit, type SortOrder } from './lib/types';
   import Tweet from './lib/Tweet.svelte';
   import Icon from './lib/Icon.svelte';
@@ -117,11 +117,39 @@
   let feedGen = 0;
   let searchGen = 0;
 
-  /** Open a folder: it is a different query, and folder-scoped search follows. */
+  interface FolderSnapshot {
+    scrollTop: number;
+    posts: PostView[];
+    complete: boolean;
+    sortOrder: SortOrder;
+  }
+  const folderCache = new Map<string, FolderSnapshot>();
+  const cacheKey = (cat: string | null) => cat ?? '__all__';
+  let pendingScrollTop: number | null = null;
+  let lastSortOrder: SortOrder = 'bookmarkOrder';
+
+  /** Open a folder, saving & restoring each folder's loaded list and scroll position. */
   function pickCategory(id: string | null, label: string | null) {
     if (id !== activeCategory) {
-      posts = [];
-      complete = false;
+      if (!query.trim() && scroller) {
+        folderCache.set(cacheKey(activeCategory), {
+          scrollTop: scroller.scrollTop,
+          posts,
+          complete,
+          sortOrder,
+        });
+      }
+      const saved = folderCache.get(cacheKey(id));
+      if (saved && saved.sortOrder === sortOrder) {
+        posts = saved.posts;
+        complete = saved.complete;
+        loading = false;
+        pendingScrollTop = saved.scrollTop;
+      } else {
+        posts = [];
+        complete = false;
+        pendingScrollTop = 0;
+      }
       searchAllFolders = false;
     }
     activeCategory = id;
@@ -186,6 +214,14 @@
     if (hits) {
       const hit = hits.find((h) => h.post.id === view.id);
       if (hit) hit.post = view;
+    }
+    for (const [key, snap] of folderCache) {
+      if (key === cacheKey(UNFILED_FILTER) && (view.filings?.length || view.filed)) {
+        snap.posts = snap.posts.filter((p) => p.id !== view.id);
+      } else {
+        const idx = snap.posts.findIndex((p) => p.id === view.id);
+        if (idx >= 0) snap.posts[idx] = view;
+      }
     }
     if (tagging?.id === view.id) tagging = view;
     categoriesRevision += 1;
@@ -312,9 +348,28 @@
   // got a quiet moment. Reading `activeCategory` and running the body
   // untracked leaves one dependency: the folder.
   $effect(() => {
-    void activeCategory;
-    void sortOrder;
-    untrack(() => void refresh(true));
+    const cat = activeCategory;
+    const sort = sortOrder;
+    const sortChanged = sort !== lastSortOrder;
+    lastSortOrder = sort;
+
+    untrack(() => {
+      if (sortChanged) {
+        folderCache.delete(cacheKey(cat));
+        pendingScrollTop = 0;
+        if (scroller) scroller.scrollTop = 0;
+        void refresh(true);
+        return;
+      }
+      const targetScroll = pendingScrollTop;
+      pendingScrollTop = null;
+      if (targetScroll !== null) {
+        void tick().then(() => {
+          if (scroller && activeCategory === cat) scroller.scrollTop = targetScroll;
+        });
+      }
+      void refresh(posts.length === 0);
+    });
   });
 
   // A batch names the posts it touched, so the feed re-reads those rows
@@ -357,6 +412,7 @@
     void api
       .onClassifyDone(() => {
         if (!alive) return;
+        folderCache.clear();
         void refresh();
       })
       .then((off) => {
@@ -740,7 +796,10 @@
           onsettings={() => (showSettings = true)}
           revision={inferenceRevision}
           onchanged={() => (categoriesRevision += 1)}
-          onreset={() => void refresh(true)}
+          onreset={() => {
+            folderCache.clear();
+            void refresh(true);
+          }}
           addRequest={addFolderSignal}
         />
 
