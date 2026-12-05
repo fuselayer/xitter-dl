@@ -660,11 +660,19 @@ fn search(
     query: String,
     limit: usize,
     category: Option<String>,
+    sort: Option<xdl_core::search::SearchSort>,
 ) -> Result<Vec<SearchHit>, String> {
     let lib = state.reader()?;
     // The library default uses U+0001/U+0002 delimiters so the frontend builds
     // DOM nodes instead of parsing HTML — see `xdl_core::search::SNIPPET_OPEN`.
-    xdl_core::search::search_in(lib.conn(), &query, category.as_deref(), limit).map_err(err)
+    xdl_core::search::search_sorted_in(
+        lib.conn(),
+        &query,
+        category.as_deref(),
+        sort.unwrap_or_default(),
+        limit,
+    )
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -1012,6 +1020,20 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
                 }
             }
         };
+        let record_version = |v: &str| {
+            if let Ok(mut p) = pairing.lock() {
+                if p.note_script_version(v) {
+                    persist_pairing(&pairing_path, &p);
+                }
+                if let Some(eff) = p.effective_script_version() {
+                    if let Ok(mut slot) = last_version.lock() {
+                        *slot = Some(eff.to_owned());
+                    }
+                }
+            } else if let Ok(mut slot) = last_version.lock() {
+                *slot = Some(v.to_owned());
+            }
+        };
         // A successful exchange changes the persisted state, and the bridge is
         // where that happens, so the write belongs here.
         match &event {
@@ -1029,16 +1051,13 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
             BridgeEvent::Seen { script_version, at } => {
                 last_capture.store(*at, Ordering::Relaxed);
                 if let Some(v) = script_version {
-                    if let Ok(mut slot) = last_version.lock() {
-                        *slot = Some(v.clone());
-                    }
-                    if let Ok(mut p) = pairing.lock() {
-                        if p.note_script_version(v) {
-                            persist_pairing(&pairing_path, &p);
-                        }
-                    }
+                    record_version(v);
                     focus_if_updated(v);
                 }
+            }
+            BridgeEvent::ScriptInstalled { script_version, .. } => {
+                record_version(script_version);
+                focus_if_updated(script_version);
             }
             BridgeEvent::PairRequested { .. } => {}
             // The only evidence that a browser is on the other end right now.
@@ -1046,14 +1065,7 @@ fn start_bridge(app: &tauri::AppHandle, state: &AppState) -> xdl_core::Result<()
             BridgeEvent::Captured(report) => {
                 last_capture.store(xdl_core::now(), Ordering::Relaxed);
                 if let Some(v) = &report.script_version {
-                    if let Ok(mut slot) = last_version.lock() {
-                        *slot = Some(v.clone());
-                    }
-                    if let Ok(mut p) = pairing.lock() {
-                        if p.note_script_version(v) {
-                            persist_pairing(&pairing_path, &p);
-                        }
-                    }
+                    record_version(v);
                     focus_if_updated(v);
                 }
             }

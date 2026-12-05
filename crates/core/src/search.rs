@@ -40,6 +40,35 @@ const RRF_K: f64 = 60.0;
 /// fusion has something to work with.
 const CANDIDATES_PER_RETRIEVER: usize = 200;
 
+/// Ordering for search query results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchSort {
+    #[default]
+    Relevance,
+    BookmarkOrder,
+    NewestPosted,
+    OldestPosted,
+    MostLiked,
+    MostViewed,
+    RecentlyFiled,
+}
+
+impl SearchSort {
+    pub fn as_post_sort(self) -> Option<crate::db::read::SortOrder> {
+        use crate::db::read::SortOrder;
+        match self {
+            SearchSort::Relevance => None,
+            SearchSort::BookmarkOrder => Some(SortOrder::BookmarkOrder),
+            SearchSort::NewestPosted => Some(SortOrder::NewestPosted),
+            SearchSort::OldestPosted => Some(SortOrder::OldestPosted),
+            SearchSort::MostLiked => Some(SortOrder::MostLiked),
+            SearchSort::MostViewed => Some(SortOrder::MostViewed),
+            SearchSort::RecentlyFiled => Some(SortOrder::RecentlyFiled),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
@@ -99,7 +128,26 @@ pub fn search_in(
     category: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    search_with_in(conn, query, category, limit, SNIPPET_OPEN, SNIPPET_CLOSE)
+    search_with_in_sorted(
+        conn,
+        query,
+        category,
+        SearchSort::Relevance,
+        limit,
+        SNIPPET_OPEN,
+        SNIPPET_CLOSE,
+    )
+}
+
+/// Search bookmarks with folder scope and an explicit sort order.
+pub fn search_sorted_in(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
+    sort: SearchSort,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    search_with_in_sorted(conn, query, category, sort, limit, SNIPPET_OPEN, SNIPPET_CLOSE)
 }
 
 /// As [`search`], with control over match highlighting delimiters.
@@ -110,7 +158,7 @@ pub fn search_with(
     open: &str,
     close: &str,
 ) -> Result<Vec<SearchHit>> {
-    search_with_in(conn, query, None, limit, open, close)
+    search_with_in_sorted(conn, query, None, SearchSort::Relevance, limit, open, close)
 }
 
 /// Search bookmarks with folder scope and custom highlight delimiters.
@@ -122,20 +170,43 @@ pub fn search_with_in(
     open: &str,
     close: &str,
 ) -> Result<Vec<SearchHit>> {
+    search_with_in_sorted(
+        conn,
+        query,
+        category,
+        SearchSort::Relevance,
+        limit,
+        open,
+        close,
+    )
+}
+
+/// Search bookmarks with folder scope, sort order, and custom highlight delimiters.
+pub fn search_with_in_sorted(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
+    sort: SearchSort,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Result<Vec<SearchHit>> {
     let match_expr = match fts_query(query) {
         Some(e) => e,
         None => return Ok(Vec::new()),
     };
+
+    let cap = limit.max(CANDIDATES_PER_RETRIEVER);
 
     // Retriever name -> (ranked post ids, snippet by id)
     let mut rankings: Vec<(&'static str, Vec<String>, HashMap<String, String>)> = Vec::new();
 
     // A retriever that errors is skipped, not fatal. A malformed query for one
     // tokenizer must never make the search box return nothing at all.
-    if let Ok(r) = run_retriever(conn, "posts_fts_uni", category, &match_expr, open, close) {
+    if let Ok(r) = run_retriever(conn, "posts_fts_uni", category, sort, cap, &match_expr, open, close) {
         rankings.push(("unicode61", r.0, r.1));
     }
-    if let Ok(r) = run_retriever(conn, "posts_fts_sub", category, &match_expr, open, close) {
+    if let Ok(r) = run_retriever(conn, "posts_fts_sub", category, sort, cap, &match_expr, open, close) {
         rankings.push(("trigram", r.0, r.1));
     }
 
@@ -167,17 +238,120 @@ pub fn search_with_in(
         .map(|(id, (score, matched, snippet))| (id, score, matched, snippet))
         .collect();
 
-    // Deterministic tie-break on post id: equal RRF scores are common with
-    // small result sets, and an unstable order makes the UI flicker between
-    // identical keystrokes.
-    ordered.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    if let Some(post_sort) = sort.as_post_sort() {
+        sort_candidates(conn, &mut ordered, post_sort)?;
+    } else {
+        // Deterministic tie-break on post id: equal RRF scores are common with
+        // small result sets, and an unstable order makes the UI flicker between
+        // identical keystrokes.
+        ordered.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
     ordered.truncate(limit);
 
     load_hits(conn, ordered)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SortKeys {
+    sort_index: Option<i64>,
+    created_at: Option<i64>,
+    like_count: i64,
+    view_count: Option<i64>,
+    recently_filed: Option<i64>,
+}
+
+fn cmp_opt_desc(a: Option<i64>, b: Option<i64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn cmp_opt_asc(a: Option<i64>, b: Option<i64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn sort_candidates(
+    conn: &Connection,
+    ordered: &mut [(String, f64, Vec<String>, Option<String>)],
+    sort: crate::db::read::SortOrder,
+) -> Result<()> {
+    use crate::db::read::SortOrder;
+
+    if ordered.is_empty() {
+        return Ok(());
+    }
+
+    let ids: Vec<String> = ordered.iter().map(|(id, ..)| id.clone()).collect();
+    let mut keys: HashMap<String, SortKeys> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(400) {
+        let placeholders = std::iter::repeat("?").take(chunk.len()).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT p.id,
+                    CAST(b.sort_index AS INTEGER),
+                    p.created_at,
+                    p.like_count,
+                    p.view_count,
+                    (SELECT MAX(pc.classified_at) FROM post_categories pc WHERE pc.post_id = p.id)
+               FROM posts p
+               JOIN bookmarks b ON b.post_id = p.id
+              WHERE p.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            keys.insert(
+                id,
+                SortKeys {
+                    sort_index: row.get(1)?,
+                    created_at: row.get(2)?,
+                    like_count: row.get(3)?,
+                    view_count: row.get(4)?,
+                    recently_filed: row.get(5)?,
+                },
+            );
+        }
+    }
+
+    ordered.sort_by(|a, b| {
+        let ka = keys.get(&a.0).copied().unwrap_or_default();
+        let kb = keys.get(&b.0).copied().unwrap_or_default();
+        let ord = match sort {
+            SortOrder::BookmarkOrder => cmp_opt_desc(ka.sort_index, kb.sort_index)
+                .then_with(|| cmp_opt_desc(ka.created_at, kb.created_at)),
+            SortOrder::NewestPosted => {
+                cmp_opt_desc(ka.created_at, kb.created_at).then_with(|| b.0.cmp(&a.0))
+            }
+            SortOrder::OldestPosted => {
+                cmp_opt_asc(ka.created_at, kb.created_at).then_with(|| a.0.cmp(&b.0))
+            }
+            SortOrder::MostLiked => kb
+                .like_count
+                .cmp(&ka.like_count)
+                .then_with(|| cmp_opt_desc(ka.created_at, kb.created_at)),
+            SortOrder::MostViewed => cmp_opt_desc(ka.view_count, kb.view_count)
+                .then_with(|| kb.like_count.cmp(&ka.like_count)),
+            SortOrder::RecentlyFiled => cmp_opt_desc(ka.recently_filed, kb.recently_filed)
+                .then_with(|| cmp_opt_desc(ka.created_at, kb.created_at)),
+        };
+        ord.then_with(|| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then_with(|| a.0.cmp(&b.0))
+    });
+    Ok(())
 }
 
 /// Run one FTS retriever over bookmarked posts, returning ranked post IDs and snippets.
@@ -185,10 +359,16 @@ fn run_retriever(
     conn: &Connection,
     table: &str,
     category: Option<&str>,
+    sort: SearchSort,
+    cap: usize,
     match_expr: &str,
     open: &str,
     close: &str,
 ) -> Result<(Vec<String>, HashMap<String, String>)> {
+    let order_by = match sort.as_post_sort() {
+        Some(post_sort) => post_sort.order_by_sql().to_string(),
+        None => format!("bm25({table})"),
+    };
     let sql = match category {
         None => format!(
             "SELECT d.post_id,
@@ -196,9 +376,10 @@ fn run_retriever(
                FROM {table}
                JOIN search_docs d ON d.rowid = {table}.rowid
                JOIN bookmarks b ON b.post_id = d.post_id
+               JOIN posts p ON p.id = d.post_id
               WHERE {table} MATCH ?1
-              ORDER BY bm25({table})
-              LIMIT {CANDIDATES_PER_RETRIEVER}"
+              ORDER BY {order_by}
+              LIMIT {cap}"
         ),
         Some(crate::db::read::UNFILED_FILTER) => format!(
             "SELECT d.post_id,
@@ -206,12 +387,13 @@ fn run_retriever(
                FROM {table}
                JOIN search_docs d ON d.rowid = {table}.rowid
                JOIN bookmarks b ON b.post_id = d.post_id
+               JOIN posts p ON p.id = d.post_id
               WHERE {table} MATCH ?1
                 AND NOT EXISTS (
                         SELECT 1 FROM post_categories pc WHERE pc.post_id = b.post_id
                     )
-              ORDER BY bm25({table})
-              LIMIT {CANDIDATES_PER_RETRIEVER}"
+              ORDER BY {order_by}
+              LIMIT {cap}"
         ),
         Some(_) => format!(
             "WITH RECURSIVE under(id) AS (
@@ -224,14 +406,15 @@ fn run_retriever(
                FROM {table}
                JOIN search_docs d ON d.rowid = {table}.rowid
                JOIN bookmarks b ON b.post_id = d.post_id
+               JOIN posts p ON p.id = d.post_id
               WHERE {table} MATCH ?1
                 AND EXISTS (
                         SELECT 1 FROM post_categories pc
                          WHERE pc.post_id = b.post_id
                            AND pc.category_id IN (SELECT id FROM under)
                     )
-              ORDER BY bm25({table})
-              LIMIT {CANDIDATES_PER_RETRIEVER}"
+              ORDER BY {order_by}
+              LIMIT {cap}"
         ),
     };
 
@@ -587,6 +770,114 @@ mod tests {
         assert_eq!(
             ids(&search_in(conn, "compilers", Some(crate::db::read::UNFILED_FILTER), 10).unwrap()),
             vec!["2"]
+        );
+    }
+
+    fn tweet_with_meta(
+        id: &str,
+        created_at: &str,
+        likes: i64,
+        views: Option<&str>,
+        text: &str,
+    ) -> serde_json::Value {
+        let mut t = json!({
+            "__typename": "Tweet",
+            "rest_id": id,
+            "core": { "user_results": { "result": {
+                "rest_id": format!("u{id}"),
+                "core": { "name": "User", "screen_name": "user" },
+                "legacy": { "name": "User", "screen_name": "user" }
+            }}},
+            "legacy": {
+                "id_str": id,
+                "full_text": text,
+                "created_at": created_at,
+                "favorite_count": likes,
+                "entities": { "urls": [] }
+            }
+        });
+        if let Some(v) = views {
+            t["views"] = json!({ "count": v });
+        }
+        t
+    }
+
+    #[test]
+    fn search_sorted_supports_all_sort_orders_and_category_scope() {
+        let l = crate::db::Library::open_in_memory().unwrap();
+        let conn = l.conn();
+
+        let body = json!({ "data": { "bookmark_timeline_v2": { "timeline": { "instructions": [
+            { "type": "TimelineAddEntries", "entries": [
+                { "entryId": "tweet-1", "sortIndex": "300",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "1", "Mon Jan 01 00:00:00 +0000 2024", 10, Some("500"), "rust alpha match"
+                    ) } } } },
+                { "entryId": "tweet-2", "sortIndex": "100",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "2", "Wed Jan 03 00:00:00 +0000 2024", 50, None, "rust beta match"
+                    ) } } } },
+                { "entryId": "tweet-3", "sortIndex": "200",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "3", "Tue Jan 02 00:00:00 +0000 2024", 30, Some("1000"), "rust gamma match"
+                    ) } } } },
+                { "entryId": "tweet-4", "sortIndex": "999",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "4", "Thu Jan 04 00:00:00 +0000 2024", 999, Some("9999"), "unrelated python post"
+                    ) } } } }
+            ]}
+        ]}}}}).to_string();
+        store_payload(conn, &body, Some("Bookmarks"), SOURCE_IMPORT, 1000).unwrap();
+
+        let folder = crate::categories::create(conn, None, "Rust", "").unwrap();
+        crate::categories::file_manual(conn, "1", &folder.id).unwrap();
+        conn.execute(
+            "UPDATE post_categories SET classified_at = 200 WHERE post_id = '1'",
+            [],
+        )
+        .unwrap();
+        crate::categories::file_manual(conn, "2", &folder.id).unwrap();
+        conn.execute(
+            "UPDATE post_categories SET classified_at = 500 WHERE post_id = '2'",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", None, SearchSort::NewestPosted, 10).unwrap()),
+            vec!["2", "3", "1"]
+        );
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", None, SearchSort::OldestPosted, 10).unwrap()),
+            vec!["1", "3", "2"]
+        );
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", None, SearchSort::BookmarkOrder, 10).unwrap()),
+            vec!["1", "3", "2"]
+        );
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", None, SearchSort::MostLiked, 10).unwrap()),
+            vec!["2", "3", "1"]
+        );
+        // NULL view_count on post 2 sorts last.
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", None, SearchSort::MostViewed, 10).unwrap()),
+            vec!["3", "1", "2"]
+        );
+        // Post 3 is unfiled (NULL classified_at) -> sorts last; 2 (500) before 1 (200).
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", None, SearchSort::RecentlyFiled, 10).unwrap()),
+            vec!["2", "1", "3"]
+        );
+
+        // Category scope composes cleanly with sort.
+        assert_eq!(
+            ids(&search_sorted_in(conn, "rust", Some(&folder.id), SearchSort::OldestPosted, 10).unwrap()),
+            vec!["1", "2"]
         );
     }
 }

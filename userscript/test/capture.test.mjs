@@ -630,7 +630,7 @@ test('paired browser pings /v1/status on boot with X-Xdl-Version', async () => {
         } else if (opts.url.includes('/v1/status')) {
           opts.onload({
             status: 200,
-            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.10' }),
+            responseText: JSON.stringify({ ok: true, v: 1, paired: true, port: 8737, bundledScriptVersion: '0.4.11' }),
           });
         } else {
           opts.onload({ status: 404, responseText: '{}' });
@@ -876,4 +876,76 @@ test('article TWEET embeds trigger passive capture of TweetResultsByRestIds for 
   assert.ok(urls.includes(embAva));
   assert.ok(!urls.includes(otherPhoto), 'must not fetch media for unreferenced tweet 888');
   assert.ok(!urls.includes(otherAva), 'must not fetch avatar for unreferenced tweet 888');
+});
+
+test('install probe page acknowledges installed version without hooking or building pill', async () => {
+  const runProbe = async (withSecret) => {
+    const preSeeded = new Map(withSecret ? [['secret', 's'.repeat(64)]] : []);
+    const reqs = [];
+    const origFetch = async () => fakeResponse(PAGE);
+    const origOpen = function () {};
+    const origSend = function () {};
+    let createCalled = false;
+    const win = {
+      crypto: { getRandomValues: (a) => a },
+      document: {
+        documentElement: {},
+        body: {},
+        addEventListener() {},
+        createElement() {
+          createCalled = true;
+          return {};
+        },
+      },
+      location: {
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        port: '8737',
+        pathname: '/install/abc123/probe',
+      },
+      fetch: origFetch,
+      XMLHttpRequest: function () {},
+    };
+    win.XMLHttpRequest.prototype = { open: origOpen, send: origSend };
+
+    const ctx = vm.createContext({
+      unsafeWindow: win,
+      location: win.location,
+      document: win.document,
+      GM_getValue: (k, d) => (preSeeded.has(k) ? preSeeded.get(k) : d),
+      GM_setValue: (k, v) => void preSeeded.set(k, v),
+      GM_xmlhttpRequest(opts) {
+        reqs.push(opts);
+        setTimeout(() => opts.onload({ status: 200, responseText: '{"ok":true}' }), 0);
+      },
+      console: { info() {}, warn() {}, log() {}, error() {} },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval: () => {},
+      URL,
+    });
+    vm.runInContext(SCRIPT, ctx);
+    await wait(40);
+    return { reqs, win, origFetch, origOpen, createCalled };
+  };
+
+  // Unpaired probe: posts /install/abc123/ack only, no /v1/status, no hooks/DOM.
+  const unpaired = await runProbe(false);
+  const ack1 = unpaired.reqs.find((r) => r.url === 'http://127.0.0.1:8737/install/abc123/ack');
+  assert.ok(ack1, 'should POST /install/<token>/ack on probe page');
+  assert.equal(ack1.method, 'POST');
+  assert.deepEqual(JSON.parse(ack1.data), { version: '0.4.11' });
+  assert.ok(!unpaired.reqs.some((r) => r.url.includes('/v1/status')));
+  assert.equal(unpaired.win.fetch, unpaired.origFetch);
+  assert.equal(unpaired.win.XMLHttpRequest.prototype.open, unpaired.origOpen);
+  assert.equal(unpaired.createCalled, false);
+
+  // Paired probe: posts /install/abc123/ack AND pings /v1/status.
+  const paired = await runProbe(true);
+  const ack2 = paired.reqs.find((r) => r.url === 'http://127.0.0.1:8737/install/abc123/ack');
+  const status2 = paired.reqs.find((r) => r.url === 'http://127.0.0.1:8737/v1/status');
+  assert.ok(ack2);
+  assert.ok(status2, 'paired probe should also ping /v1/status');
+  assert.equal(status2.headers['X-Xdl-Version'], '0.4.11');
 });

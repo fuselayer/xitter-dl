@@ -107,6 +107,13 @@
             .pairingStatus()
             .then((next) => alive && apply(next))
             .catch(() => {});
+        } else if (event.type === 'script_installed') {
+          installNote = null;
+          clearTimeout(installTimer);
+          void api
+            .pairingStatus()
+            .then((next) => alive && apply(next))
+            .catch(() => {});
         } else if (event.type === 'seen' || event.type === 'captured') {
           now = Math.floor(Date.now() / 1000);
           // A paired browser just refreshed or delivered a batch: dismiss any
@@ -118,7 +125,6 @@
             info = {
               ...info,
               lastCaptureAt: now,
-              scriptVersion: event.scriptVersion ?? info.scriptVersion,
             };
           }
           if (versionChanged) {

@@ -134,6 +134,9 @@ pub enum BridgeEvent {
     /// An already-paired script checked `/v1/status`. Keeps presence & version live.
     #[serde(rename_all = "camelCase")]
     Seen { script_version: Option<String>, at: i64 },
+    /// A newly installed or updated userscript reported its version via `/install/<token>/ack`.
+    #[serde(rename_all = "camelCase")]
+    ScriptInstalled { script_version: String, at: i64 },
     /// A browser requested one-click approval inside the window.
     #[serde(rename_all = "camelCase")]
     PairRequested { id: String, label: Option<String>, at: i64 },
@@ -602,25 +605,82 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
                         _ => Err((405, format!("{method} is not allowed here"))),
                     };
                 }
+                if tail == "probe" {
+                    if method != "GET" {
+                        return Err((405, format!("{method} is not allowed here")));
+                    }
+                    let valid = {
+                        let gate = ctx
+                            .install_gate
+                            .lock()
+                            .map_err(|_| (500u16, "state poisoned".to_string()))?;
+                        gate.verify(token, crate::now())
+                    };
+                    if !valid {
+                        return Err((404, "no such endpoint".into()));
+                    }
+                    return Ok(Response::Html(200, script::render_probe_page().to_owned()));
+                }
+                if tail == "ack" {
+                    if method != "POST" {
+                        return Err((405, format!("{method} is not allowed here")));
+                    }
+                    let body: serde_json::Value = serde_json::from_str(req.text().unwrap_or(""))
+                        .map_err(|_| (400u16, "expected a JSON object".to_string()))?;
+                    let version = body
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|v| script::is_valid_version(v))
+                        .ok_or_else(|| (400u16, "missing or invalid \"version\"".to_string()))?;
+                    let now = crate::now();
+                    let valid = {
+                        let mut gate = ctx
+                            .install_gate
+                            .lock()
+                            .map_err(|_| (500u16, "state poisoned".to_string()))?;
+                        gate.mark_acknowledged(token, version, now)
+                    };
+                    if !valid {
+                        return Err((404, "no such endpoint".into()));
+                    }
+                    (ctx.notify)(BridgeEvent::ScriptInstalled {
+                        script_version: version.to_owned(),
+                        at: now,
+                    });
+                    return Ok(Response::Json(200, serde_json::json!({ "ok": true })));
+                }
                 if tail == "status" {
                     if method != "GET" {
                         return Err((405, format!("{method} is not allowed here")));
                     }
-                    let fetched = {
+                    let token_status = {
                         let gate = ctx
                             .install_gate
                             .lock()
                             .map_err(|_| (500u16, "state poisoned".to_string()))?;
                         gate.status(token, crate::now())
                     };
-                    let Some(script_fetched) = fetched else {
+                    let Some(token_status) = token_status else {
                         return Err((404, "no such endpoint".into()));
                     };
-                    let active_version = ctx
+                    let paired_version = ctx
                         .pairing
                         .lock()
                         .ok()
                         .and_then(|p| p.effective_script_version().map(str::to_owned));
+                    let active_version = match (paired_version, token_status.acknowledged_version.clone()) {
+                        (Some(p), Some(a)) => {
+                            if script::version_is_older(&p, &a) {
+                                Some(a)
+                            } else {
+                                Some(p)
+                            }
+                        }
+                        (Some(p), None) => Some(p),
+                        (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
                     let target = script::bundled_script_version();
                     let up_to_date = active_version
                         .as_deref()
@@ -629,7 +689,8 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
                         200,
                         serde_json::json!({
                             "ok": true,
-                            "scriptFetched": script_fetched,
+                            "scriptFetched": token_status.fetched,
+                            "acknowledgedVersion": token_status.acknowledged_version,
                             "targetVersion": target,
                             "activeVersion": active_version,
                             "upToDate": up_to_date,
@@ -655,9 +716,10 @@ fn route(req: &Request, ctx: &Ctx) -> std::result::Result<Response, (u16, String
             if !valid {
                 return Err((404, "no such endpoint".into()));
             }
+            let auto_open = ctx.pairing.lock().map(|p| p.is_paired()).unwrap_or(false);
             Ok(Response::Html(
                 200,
-                script::render_install_page(rest, script::bundled_script_version()),
+                script::render_install_page(rest, script::bundled_script_version(), auto_open),
             ))
         }
 
@@ -1222,20 +1284,28 @@ mod tests {
 
     #[test]
     fn install_landing_page_and_status_track_script_fetch() {
-        let (mut b, _, _) = start_test_bridge();
+        let (mut b, _, events) = start_test_bridge();
         let page_url = b.issue_script_install_page_url().unwrap();
         let page_path = page_url.strip_prefix(&format!("http://127.0.0.1:{}", b.port())).unwrap();
         let status_path = format!("{page_path}/status");
+        let probe_path = format!("{page_path}/probe");
+        let ack_path = format!("{page_path}/ack");
         let script_path = format!("{page_path}/{}", script::SCRIPT_FILENAME);
 
         let (s_html, body_html) = raw(b.port(), &format!("GET {page_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
         assert_eq!(s_html, 200);
         assert!(body_html.contains(&script_path));
+        assert!(body_html.contains(&probe_path));
+
+        let (s_probe, body_probe) = raw(b.port(), &format!("GET {probe_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+        assert_eq!(s_probe, 200);
+        assert!(body_probe.contains("xdl probe"));
 
         let (s1, b1) = get(b.port(), &status_path, None);
         assert_eq!(s1, 200);
         let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
         assert_eq!(v1["scriptFetched"], false);
+        assert_eq!(v1["upToDate"], false);
 
         let (s_js, _) = get(b.port(), &script_path, None);
         assert_eq!(s_js, 200);
@@ -1244,6 +1314,29 @@ mod tests {
         assert_eq!(s2, 200);
         let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
         assert_eq!(v2["scriptFetched"], true);
+        assert_eq!(v2["upToDate"], false);
+
+        // Invalid version or wrong token rejected.
+        let (s_bad_ver, _) = post(b.port(), &ack_path, r#"{"version":"bad"}"#, None);
+        assert_eq!(s_bad_ver, 400);
+        let (s_bad_tok, _) = post(b.port(), "/install/wrong/ack", r#"{"version":"9.9.9"}"#, None);
+        assert_eq!(s_bad_tok, 404);
+
+        // Valid ack updates status and emits ScriptInstalled even when unpaired.
+        let bundled = script::bundled_script_version();
+        let (s_ack, _) = post(b.port(), &ack_path, &format!(r#"{{"version":"{bundled}"}}"#), None);
+        assert_eq!(s_ack, 200);
+
+        let (s3, b3) = get(b.port(), &status_path, None);
+        assert_eq!(s3, 200);
+        let v3: serde_json::Value = serde_json::from_str(&b3).unwrap();
+        assert_eq!(v3["acknowledgedVersion"], bundled);
+        assert_eq!(v3["activeVersion"], bundled);
+        assert_eq!(v3["upToDate"], true);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            BridgeEvent::ScriptInstalled { script_version, .. } if script_version == bundled
+        )));
 
         let (s_bad, _) = get(b.port(), "/install/wrong/status", None);
         assert_eq!(s_bad, 404);

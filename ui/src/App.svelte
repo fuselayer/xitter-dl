@@ -6,6 +6,7 @@
     type LightboxItem,
     type PostView,
     type SearchHit,
+    type SearchSort,
     type SortOrder,
     type Tweet as TweetModel,
   } from './lib/types';
@@ -64,6 +65,7 @@
   let activeCategory = $state<string | null>(null);
   let activeLabel = $state<string | null>(null);
   let sortOrder = $state<SortOrder>('bookmarkOrder');
+  let searchSort = $state<SearchSort>('relevance');
   let searchAllFolders = $state(false);
   let toast = $state<{ text: string; undo?: () => Promise<void> } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -487,25 +489,34 @@
   });
 
   // Debounce: search runs on every keystroke in Rust, scoped to the open folder
-  // by default (or across all bookmarks when toggled).
+  // by default (or across all bookmarks when toggled) and sorted by searchSort.
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastSearchQuery = '';
   $effect(() => {
     const q = query.trim();
     const scope = searchAllFolders ? null : activeCategory;
+    const sort = searchSort;
     const gen = ++searchGen;
     clearTimeout(searchTimer);
     if (!q) {
+      lastSearchQuery = '';
       hits = null;
       return;
     }
-    searchTimer = setTimeout(async () => {
-      try {
-        const res = await api.search(q, 200, scope);
-        if (gen === searchGen) hits = res;
-      } catch (e) {
-        if (gen === searchGen) error = String(e);
-      }
-    }, 150);
+    const onlySortChanged = q === lastSearchQuery;
+    lastSearchQuery = q;
+    if (onlySortChanged && scroller) scroller.scrollTop = 0;
+    searchTimer = setTimeout(
+      async () => {
+        try {
+          const res = await api.search(q, 200, scope, sort);
+          if (gen === searchGen) hits = res;
+        } catch (e) {
+          if (gen === searchGen) error = String(e);
+        }
+      },
+      onlySortChanged ? 0 : 150,
+    );
     return () => clearTimeout(searchTimer);
   });
 
@@ -666,11 +677,21 @@
               {/if}
             </p>
           </div>
-          {#if !query}
+          {#if !query.trim()}
             <select class="sort-select" bind:value={sortOrder} aria-label="Sort bookmarks">
               <option value="bookmarkOrder">Bookmark order</option>
               <option value="newestPosted">Newest posted</option>
               <option value="oldestPosted">Oldest posted</option>
+              <option value="mostLiked">Most liked</option>
+              <option value="mostViewed">Most viewed</option>
+              <option value="recentlyFiled">Recently filed</option>
+            </select>
+          {:else}
+            <select class="sort-select" bind:value={searchSort} aria-label="Sort search results">
+              <option value="relevance">Best match</option>
+              <option value="newestPosted">Newest posted</option>
+              <option value="oldestPosted">Oldest posted</option>
+              <option value="bookmarkOrder">Bookmark order</option>
               <option value="mostLiked">Most liked</option>
               <option value="mostViewed">Most viewed</option>
               <option value="recentlyFiled">Recently filed</option>

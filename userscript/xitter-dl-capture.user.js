@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.10
+// @version      0.4.11
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
 // @match        https://twitter.com/*
+// @include      /^http:\/\/127\.0\.0\.1:\d+\/install\/[^/]+(?:\/probe)?(?:\?.*)?$/
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
@@ -64,7 +65,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.10',
+    scriptVersion: '0.4.11',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -2203,7 +2204,64 @@
     } catch (_) {}
   }
 
+  function installProbeInfo() {
+    let loc = null;
+    try {
+      loc = W.location;
+    } catch (_) {}
+    if (!loc || typeof loc.pathname !== 'string') {
+      try {
+        loc = typeof location !== 'undefined' ? location : null;
+      } catch (_) {
+        loc = null;
+      }
+    }
+    if (!loc) return null;
+    try {
+      if (loc.protocol !== 'http:' || loc.hostname !== '127.0.0.1') return null;
+      const port = Number(loc.port);
+      if (!Number.isInteger(port) || port <= 0) return null;
+      const m = String(loc.pathname || '').match(/^\/install\/([^/]+)(?:\/probe)?$/);
+      if (!m) return null;
+      return { port: port, token: m[1] };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function acknowledgeInstall(port, token) {
+    try {
+      gmRequest({
+        method: 'POST',
+        url: 'http://127.0.0.1:' + port + '/install/' + encodeURIComponent(token) + '/ack',
+        data: JSON.stringify({ version: CFG.scriptVersion }),
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 3000,
+      }).catch(function () {});
+    } catch (_) {}
+    try {
+      const secret = store.get('secret', null);
+      if (secret) {
+        gmRequest({
+          method: 'GET',
+          url: 'http://127.0.0.1:' + port + '/v1/status',
+          headers: {
+            Authorization: 'Bearer ' + secret,
+            'X-Xdl-Version': CFG.scriptVersion,
+          },
+          timeout: 3000,
+        }).catch(function () {});
+      }
+    } catch (_) {}
+  }
+
   function boot() {
+    const probe = installProbeInfo();
+    if (probe) {
+      acknowledgeInstall(probe.port, probe.token);
+      return;
+    }
+
     // Registered on every route on purpose. This is the control you reach for
     // when a page will not load, so it must not depend on one having loaded.
     menus();

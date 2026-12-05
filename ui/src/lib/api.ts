@@ -24,6 +24,7 @@ import type {
   LibraryStats,
   PostView,
   SearchHit,
+  SearchSort,
   SortOrder,
   TestResult,
 } from './types';
@@ -125,8 +126,9 @@ export async function search(
   query: string,
   limit = 50,
   category: string | null = null,
+  sort: SearchSort = 'relevance',
 ): Promise<SearchHit[]> {
-  return invoke<SearchHit[]>('search', { query, limit, category });
+  return invoke<SearchHit[]>('search', { query, limit, category, sort });
 }
 
 export async function stats(): Promise<LibraryStats> {
@@ -231,6 +233,7 @@ export interface CaptureReport {
 export type BridgeEvent =
   | { type: 'paired'; label: string | null; at: number }
   | { type: 'seen'; scriptVersion: string | null; at: number }
+  | { type: 'script_installed'; scriptVersion: string; at: number }
   | { type: 'pair_requested'; id: string; label: string | null; at: number }
   | ({ type: 'captured' } & CaptureReport)
   | { type: 'rejected'; reason: string; at: number };

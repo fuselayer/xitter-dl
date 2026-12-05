@@ -378,6 +378,8 @@ export type SortOrder =
   | 'mostViewed'
   | 'recentlyFiled';
 
+export type SearchSort = 'relevance' | SortOrder;
+
 export interface ImportResult {
   files: number;
   seen: number;

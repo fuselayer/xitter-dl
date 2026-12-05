@@ -418,7 +418,7 @@ pub enum SortOrder {
 }
 
 impl SortOrder {
-    fn order_by_sql(self) -> &'static str {
+    pub(crate) fn order_by_sql(self) -> &'static str {
         match self {
             SortOrder::BookmarkOrder => {
                 "CAST(b.sort_index AS INTEGER) DESC NULLS LAST, p.created_at DESC"

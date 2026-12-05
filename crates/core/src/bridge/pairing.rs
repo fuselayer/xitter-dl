@@ -303,12 +303,18 @@ impl Pairing {
             .filter(|s| !s.is_empty())
     }
 
-    /// Record a live script version seen on `/v1/status` or `/v1/capture`.
-    /// Returns `true` when the persisted value changed.
+    /// Record a live script version seen on `/v1/status`, `/v1/capture`, or
+    /// `/install/<token>/ack`. Ignores empty strings and stale downgrades from
+    /// un-reloaded browser tabs. Returns `true` when the persisted value changed.
     pub fn note_script_version(&mut self, version: &str) -> bool {
         let trimmed = version.trim();
-        if trimmed.is_empty() || self.last_script_version.as_deref() == Some(trimmed) {
+        if trimmed.is_empty() {
             return false;
+        }
+        if let Some(current) = self.last_script_version.as_deref() {
+            if current == trimmed || super::script::version_is_older(trimmed, current) {
+                return false;
+            }
         }
         self.last_script_version = Some(trimmed.to_owned());
         true
@@ -713,15 +719,18 @@ mod tests {
         p.paired_label = Some("userscript 0.4.5".into());
         assert_eq!(p.effective_script_version(), Some("0.4.5"));
 
-        // Note live version overrides legacy label and detects changes.
+        // Note live version overrides legacy label, detects upgrades, and ignores downgrades.
         assert!(!p.note_script_version("   "));
         assert!(p.note_script_version("0.4.7"));
         assert!(!p.note_script_version("0.4.7"));
-        assert_eq!(p.effective_script_version(), Some("0.4.7"));
+        assert!(!p.note_script_version("0.4.6"));
+        assert!(p.note_script_version("0.4.11"));
+        assert!(!p.note_script_version("0.4.9"));
+        assert_eq!(p.effective_script_version(), Some("0.4.11"));
 
         let json = p.to_json().unwrap();
         let (mut loaded, _) = Pairing::load_or_generate(Some(&json)).unwrap();
-        assert_eq!(loaded.effective_script_version(), Some("0.4.7"));
+        assert_eq!(loaded.effective_script_version(), Some("0.4.11"));
 
         loaded.revoke().unwrap();
         assert_eq!(loaded.effective_script_version(), None);

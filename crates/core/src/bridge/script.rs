@@ -21,7 +21,7 @@ pub const BUNDLED_SCRIPT: &str =
 pub const SCRIPT_FILENAME: &str = "xitter-dl-capture.user.js";
 
 /// How long an issued one-click install/update URL remains valid.
-pub const INSTALL_TOKEN_TTL_SECS: i64 = 120;
+pub const INSTALL_TOKEN_TTL_SECS: i64 = 300;
 
 const TOKEN_BYTES: usize = 32;
 
@@ -75,6 +75,11 @@ pub fn version_is_older(installed: &str, bundled: &str) -> bool {
     false
 }
 
+/// Returns `true` iff `raw` parses as a valid numeric dotted version.
+pub fn is_valid_version(raw: &str) -> bool {
+    parse_version(raw).is_some()
+}
+
 fn parse_version(raw: &str) -> Option<Vec<u64>> {
     let s = raw.trim().strip_prefix(['v', 'V']).unwrap_or(raw.trim());
     if s.is_empty() {
@@ -95,9 +100,18 @@ struct InstallToken {
     value: String,
     issued_at: i64,
     fetched: bool,
+    acknowledged_version: Option<String>,
 }
 
-/// In-memory gate controlling `/install/<token>` and `/install/<token>/xitter-dl-capture.user.js`.
+/// Live status of an install token returned by [`ScriptInstallGate::status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallTokenStatus {
+    pub fetched: bool,
+    pub acknowledged_version: Option<String>,
+}
+
+/// In-memory gate controlling `/install/<token>`, `/install/<token>/probe`,
+/// `/install/<token>/ack`, and `/install/<token>/xitter-dl-capture.user.js`.
 ///
 /// Deliberately non-serializable so install tokens never hit disk.
 #[derive(Debug, Default)]
@@ -117,6 +131,7 @@ impl ScriptInstallGate {
             value: value.clone(),
             issued_at: now,
             fetched: false,
+            acknowledged_version: None,
         });
         Ok(value)
     }
@@ -126,14 +141,17 @@ impl ScriptInstallGate {
         self.status(presented, now).is_some()
     }
 
-    /// Return `Some(fetched)` when `presented` is a live, unexpired token.
-    pub fn status(&self, presented: &str, now: i64) -> Option<bool> {
+    /// Return token status when `presented` is a live, unexpired token.
+    pub fn status(&self, presented: &str, now: i64) -> Option<InstallTokenStatus> {
         let token = self.active.as_ref()?;
         if now - token.issued_at >= INSTALL_TOKEN_TTL_SECS {
             return None;
         }
         if super::pairing::constant_time_eq(token.value.as_bytes(), presented.as_bytes()) {
-            Some(token.fetched)
+            Some(InstallTokenStatus {
+                fetched: token.fetched,
+                acknowledged_version: token.acknowledged_version.clone(),
+            })
         } else {
             None
         }
@@ -153,13 +171,45 @@ impl ScriptInstallGate {
         token.fetched = true;
         true
     }
+
+    /// Verify `presented` and record an acknowledged userscript `version`.
+    pub fn mark_acknowledged(&mut self, presented: &str, version: &str, now: i64) -> bool {
+        let trimmed = version.trim();
+        if !is_valid_version(trimmed) {
+            return false;
+        }
+        let Some(token) = self.active.as_mut() else {
+            return false;
+        };
+        if now - token.issued_at >= INSTALL_TOKEN_TTL_SECS {
+            return false;
+        }
+        if !super::pairing::constant_time_eq(token.value.as_bytes(), presented.as_bytes()) {
+            return false;
+        }
+        if token
+            .acknowledged_version
+            .as_deref()
+            .is_none_or(|cur| version_is_older(cur, trimmed))
+        {
+            token.acknowledged_version = Some(trimmed.to_owned());
+        }
+        true
+    }
+}
+
+/// Minimal probe document loaded inside a hidden iframe on the updater page so
+/// the newly installed/updated userscript can acknowledge activation right away.
+pub fn render_probe_page() -> &'static str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>xdl probe</title></head><body></body></html>"
 }
 
 /// Self-contained local HTML landing page opened for one-click Tampermonkey
-/// install/updates so the browser never sits on an empty `.user.js` tab.
-pub fn render_install_page(token: &str, version: &str) -> String {
+/// install/updates without spawning any extra blank `.user.js` tabs.
+pub fn render_install_page(token: &str, version: &str, auto_open: bool) -> String {
     let token_esc = escape_html(token);
     let ver_esc = escape_html(version);
+    let auto_open_js = if auto_open { "true" } else { "false" };
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -213,66 +263,137 @@ pub fn render_install_page(token: &str, version: &str) -> String {
     </div>
     <div class="status">
       <span id="dot" class="dot"></span>
-      <span id="msg">Opening Tampermonkey prompt for v{ver_esc}&hellip;</span>
+      <span id="msg">Checking installer status for v{ver_esc}&hellip;</span>
     </div>
     <div class="actions">
-      <a id="install-link" class="btn primary" href="/install/{token_esc}/{filename}" target="_blank" rel="noopener">
+      <a id="install-link" class="btn primary" href="/install/{token_esc}/{filename}">
         Install / Update v{ver_esc}
       </a>
       <a class="btn" href="https://x.com/i/bookmarks">Open x.com Bookmarks</a>
       <button id="close-btn" class="btn" type="button">Close tab</button>
     </div>
-    <p class="hint">
-      Click <strong>Update</strong> in Tampermonkey&rsquo;s prompt, then reload any open <code>x.com</code> tab.
-      The desktop app will focus automatically once the new script checks in.
+    <p id="hint" class="hint">
+      Click <strong>Install / Update</strong> if Tampermonkey doesn&rsquo;t prompt automatically.
+      Once you confirm in Tampermonkey, this page detects the new version automatically.
     </p>
   </main>
   <script>
     (function () {{
+      const token = '{token_esc}';
       const scriptUrl = '/install/{token_esc}/{filename}';
       const statusUrl = '/install/{token_esc}/status';
+      const probeUrl = '/install/{token_esc}/probe';
+      const autoOpen = {auto_open_js};
+      const autoKey = 'xdl_auto_' + token;
+
       const dot = document.getElementById('dot');
       const msg = document.getElementById('msg');
+      const hintEl = document.getElementById('hint');
+      const installLink = document.getElementById('install-link');
       const closeBtn = document.getElementById('close-btn');
-      let opened = false;
+
+      let done = false;
+      let autoTriggered = false;
+      let polling = false;
+      let pollTimer = null;
+      let probeFrame = null;
+      let lastProbeAt = 0;
+
       closeBtn.addEventListener('click', function () {{ window.close(); }});
 
-      // Open the .user.js target on load so Tampermonkey intercepts without leaving this tab blank.
-      setTimeout(function () {{
-        if (!opened) {{
-          opened = true;
-          try {{
-            const w = window.open(scriptUrl, '_blank', 'noopener');
-            if (!w) {{
-              msg.textContent = 'Click "Install / Update v{ver_esc}" below to open Tampermonkey.';
-            }}
-          }} catch (_) {{}}
+      function cleanupProbe() {{
+        if (probeFrame && probeFrame.parentNode) {{
+          probeFrame.parentNode.removeChild(probeFrame);
         }}
-      }}, 150);
+        probeFrame = null;
+      }}
+
+      function runProbe() {{
+        if (done) return;
+        lastProbeAt = Date.now();
+        cleanupProbe();
+        probeFrame = document.createElement('iframe');
+        probeFrame.style.display = 'none';
+        probeFrame.setAttribute('aria-hidden', 'true');
+        probeFrame.src = probeUrl + '?t=' + lastProbeAt;
+        document.body.appendChild(probeFrame);
+      }}
+
+      installLink.addEventListener('click', function () {{
+        if (done) return;
+        setTimeout(function () {{
+          if (!done) runProbe();
+        }}, 800);
+      }});
+
+      window.addEventListener('focus', function () {{
+        if (!done) {{
+          runProbe();
+          void poll();
+        }}
+      }});
+
+      document.addEventListener('visibilitychange', function () {{
+        if (!done && document.visibilityState === 'visible') {{
+          runProbe();
+          void poll();
+        }}
+      }});
 
       async function poll() {{
+        if (done || polling) return;
+        polling = true;
+        clearTimeout(pollTimer);
         try {{
           const r = await fetch(statusUrl, {{ cache: 'no-store' }});
           if (!r.ok) {{
+            done = true;
+            cleanupProbe();
             msg.textContent = 'Install link expired — click Update again inside xitter-dl.';
             return;
           }}
           const s = await r.json();
           if (s.upToDate) {{
+            done = true;
+            cleanupProbe();
             dot.className = 'dot ok';
-            msg.textContent = '\u2713 Updated & connected (v' + (s.activeVersion || s.targetVersion) + ') \u2014 you can close this tab.';
+            installLink.style.display = 'none';
+            const ver = s.activeVersion || s.targetVersion;
+            msg.textContent = (autoOpen ? '\u2713 Updated to v' : '\u2713 Installed v') + ver + ' \u2014 you can close this tab.';
+            if (hintEl) {{
+              hintEl.textContent = 'Tampermonkey is running v' + ver + '. Any already-open x.com tabs will pick it up on their next reload.';
+            }}
             return;
           }}
-          if (s.scriptFetched) {{
+          if (autoOpen && !autoTriggered && !s.scriptFetched) {{
+            let already = false;
+            try {{ already = !!sessionStorage.getItem(autoKey); }} catch (_) {{}}
+            if (!already) {{
+              autoTriggered = true;
+              try {{ sessionStorage.setItem(autoKey, '1'); }} catch (_) {{}}
+              dot.className = 'dot sent';
+              msg.textContent = 'Opening Tampermonkey prompt for v' + s.targetVersion + '\u2026';
+              window.location.assign(scriptUrl);
+            }} else {{
+              msg.textContent = 'Click Install / Update v' + s.targetVersion + ' below to install in Tampermonkey.';
+            }}
+          }} else if (s.scriptFetched) {{
             dot.className = 'dot sent';
-            msg.textContent = '\u2713 Delivered to Tampermonkey \u2014 click Update in Tampermonkey, then reload your x.com tab to activate v' + s.targetVersion + '.';
+            msg.textContent = 'Click Update / Install in Tampermonkey \u2014 detecting automatically\u2026';
+            if (Date.now() - lastProbeAt >= 1500) {{
+              runProbe();
+            }}
           }} else {{
-            msg.textContent = 'Waiting for Tampermonkey \u2014 click Install / Update v' + s.targetVersion + ' below if no prompt appeared.';
+            msg.textContent = 'Click Install / Update v' + s.targetVersion + ' below to install in Tampermonkey.';
           }}
-        }} catch (_) {{}}
-        setTimeout(poll, 1200);
+        }} catch (_) {{}} finally {{
+          polling = false;
+        }}
+        if (!done) {{
+          pollTimer = setTimeout(poll, 1200);
+        }}
       }}
-      poll();
+      void poll();
     }})();
   </script>
 </body>
@@ -345,8 +466,34 @@ mod tests {
         assert_ne!(first, second);
         assert!(!gate.verify(&first, 1010));
         assert!(gate.verify(&second, 1010));
-        assert_eq!(gate.status(&second, 1010), Some(false));
+        assert_eq!(
+            gate.status(&second, 1010),
+            Some(InstallTokenStatus { fetched: false, acknowledged_version: None })
+        );
         assert!(gate.mark_fetched(&second, 1011));
-        assert_eq!(gate.status(&second, 1012), Some(true));
+        assert_eq!(
+            gate.status(&second, 1012),
+            Some(InstallTokenStatus { fetched: true, acknowledged_version: None })
+        );
+        assert!(!gate.mark_acknowledged(&second, "not-a-version", 1013));
+        assert!(gate.mark_acknowledged(&second, "0.4.11", 1013));
+        // Ignores stale downgrades once a newer version is acknowledged.
+        assert!(gate.mark_acknowledged(&second, "0.4.9", 1014));
+        assert_eq!(
+            gate.status(&second, 1015),
+            Some(InstallTokenStatus {
+                fetched: true,
+                acknowledged_version: Some("0.4.11".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn install_page_never_spawns_blank_tabs() {
+        let html = render_install_page("tok123", "0.4.11", true);
+        assert!(!html.contains("_blank"));
+        assert!(!html.contains("window.open"));
+        assert!(html.contains("/install/tok123/probe"));
+        assert!(html.contains("/install/tok123/xitter-dl-capture.user.js"));
     }
 }
