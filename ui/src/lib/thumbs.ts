@@ -14,6 +14,10 @@ import { mediaThumb } from './api';
 const cache = new Map<string, string | null>();
 const inFlight = new Map<string, Promise<string | null>>();
 
+export function cachedThumb(hash: string): string | null {
+  return cache.get(hash) ?? null;
+}
+
 export function thumbFor(hash: string): Promise<string | null> {
   const hit = cache.get(hash);
   if (hit !== undefined) return Promise.resolve(hit);

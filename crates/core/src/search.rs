@@ -191,6 +191,64 @@ pub fn search_with_in_sorted(
     open: &str,
     close: &str,
 ) -> Result<Vec<SearchHit>> {
+    search_with_options_delims(conn, query, category, sort, false, limit, open, close)
+}
+
+/// Search bookmarks with explicit exact-match control and default delimiters.
+pub fn search_with_options(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
+    sort: SearchSort,
+    exact: bool,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    search_with_options_delims(
+        conn,
+        query,
+        category,
+        sort,
+        exact,
+        limit,
+        SNIPPET_OPEN,
+        SNIPPET_CLOSE,
+    )
+}
+
+/// Extract an explicit `"..."` quoted phrase so quoted queries always run in
+/// exact-match mode cleanly. Unbalanced quotes remain handled by `fts_query`.
+fn extract_quoted_exact(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    if trimmed.len() >= 3 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if !inner.is_empty() && !inner.contains('"') {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// Search bookmarks with explicit exact-match control, folder scope, sort
+/// order, and custom highlight delimiters.
+pub fn search_with_options_delims(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
+    sort: SearchSort,
+    exact: bool,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let quoted_inner = extract_quoted_exact(query);
+    if exact || quoted_inner.is_some() {
+        let needle = quoted_inner.unwrap_or_else(|| query.trim());
+        return search_exact(conn, needle, category, sort, limit, open, close);
+    }
+
     let match_expr = match fts_query(query) {
         Some(e) => e,
         None => return Ok(Vec::new()),
@@ -502,6 +560,282 @@ fn load_hits(
         .collect();
 
     Ok(out)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn find_exact_matches(field_lower: &str, needle_lower: &str) -> (usize, Option<(usize, usize)>) {
+    if needle_lower.is_empty() {
+        return (0, None);
+    }
+    let first_word = needle_lower.chars().next().is_some_and(is_word_char);
+    let last_word = needle_lower.chars().next_back().is_some_and(is_word_char);
+
+    let mut count = 0usize;
+    let mut first_span = None;
+    for (start, matched) in field_lower.match_indices(needle_lower) {
+        let end = start + matched.len();
+        if first_word {
+            if let Some(prev) = field_lower[..start].chars().next_back() {
+                if is_word_char(prev) {
+                    continue;
+                }
+            }
+        }
+        if last_word {
+            if let Some(next) = field_lower[end..].chars().next() {
+                if is_word_char(next) {
+                    continue;
+                }
+            }
+        }
+        if first_span.is_none() {
+            first_span = Some((start, end));
+        }
+        count += 1;
+    }
+    (count, first_span)
+}
+
+fn build_exact_snippet(
+    field: &str,
+    field_lower: &str,
+    start: usize,
+    end: usize,
+    open: &str,
+    close: &str,
+) -> String {
+    let src = if field.len() == field_lower.len()
+        && field.is_char_boundary(start)
+        && field.is_char_boundary(end)
+    {
+        field
+    } else {
+        field_lower
+    };
+
+    let mut left_idx = 0usize;
+    for (i, (byte_idx, _)) in src[..start].char_indices().rev().enumerate() {
+        left_idx = byte_idx;
+        if i >= 42 {
+            break;
+        }
+    }
+    let trimmed_left = left_idx > 0;
+    if trimmed_left {
+        if let Some(ws) = src[left_idx..start].find(char::is_whitespace) {
+            let after_ws = left_idx + ws + src[left_idx + ws..].chars().next().map_or(0, |c| c.len_utf8());
+            if after_ws < start {
+                left_idx = after_ws;
+            }
+        }
+    }
+
+    let mut right_idx = src.len();
+    for (i, (rel_idx, ch)) in src[end..].char_indices().enumerate() {
+        right_idx = end + rel_idx + ch.len_utf8();
+        if i >= 55 {
+            break;
+        }
+    }
+    let trimmed_right = right_idx < src.len();
+    if trimmed_right {
+        if let Some(ws) = src[end..right_idx].rfind(char::is_whitespace) {
+            if ws > 0 {
+                right_idx = end + ws;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if trimmed_left {
+        out.push('…');
+    }
+    out.push_str(&src[left_idx..start]);
+    out.push_str(open);
+    out.push_str(&src[start..end]);
+    out.push_str(close);
+    out.push_str(&src[end..right_idx]);
+    if trimmed_right {
+        out.push('…');
+    }
+    out
+}
+
+fn search_exact(
+    conn: &Connection,
+    query: &str,
+    category: Option<&str>,
+    sort: SearchSort,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Result<Vec<SearchHit>> {
+    let needle = query.trim();
+    if needle.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let needle_lower = needle.to_lowercase();
+    let check_at_handle = needle_lower.starts_with('@');
+
+    let mut sql = String::from(
+        "SELECT d.post_id, d.text, d.note_text, d.link_titles, d.alt_text, d.author_name, d.author_handle, p.created_at
+           FROM bookmarks b
+           JOIN posts p ON p.id = b.post_id
+           JOIN search_docs d ON d.post_id = b.post_id
+          WHERE 1 = 1",
+    );
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+    match category {
+        None => {}
+        Some(crate::db::read::UNFILED_FILTER) => {
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM post_categories pc WHERE pc.post_id = b.post_id)",
+            );
+        }
+        Some(cat_id) => {
+            bind.push(cat_id.to_owned().into());
+            let idx = bind.len();
+            sql = format!(
+                "WITH RECURSIVE under(id) AS (
+                     SELECT ?{idx}
+                     UNION ALL
+                     SELECT c.id FROM categories c JOIN under u ON c.parent_id = u.id
+                 )
+                 {sql}
+                   AND EXISTS (
+                       SELECT 1 FROM post_categories pc
+                        WHERE pc.post_id = b.post_id
+                          AND pc.category_id IN (SELECT id FROM under)
+                   )"
+            );
+        }
+    }
+    if needle.is_ascii() {
+        bind.push(needle_lower.clone().into());
+        let p_needle = bind.len();
+        let handle_part = needle_lower.strip_prefix('@').unwrap_or("");
+        bind.push(handle_part.to_owned().into());
+        let p_handle = bind.len();
+        sql.push_str(&format!(
+            " AND (
+                INSTR(LOWER(d.text), ?{p_needle}) > 0
+                OR INSTR(LOWER(d.note_text), ?{p_needle}) > 0
+                OR INSTR(LOWER(d.link_titles), ?{p_needle}) > 0
+                OR INSTR(LOWER(d.alt_text), ?{p_needle}) > 0
+                OR INSTR(LOWER(d.author_name), ?{p_needle}) > 0
+                OR INSTR(LOWER(d.author_handle), ?{p_needle}) > 0
+                OR (?{p_handle} != '' AND INSTR(LOWER(d.author_handle), ?{p_handle}) > 0)
+            )"
+        ));
+    }
+
+    let post_sort = sort.as_post_sort();
+    if let Some(s) = post_sort {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(s.order_by_sql());
+    } else {
+        sql.push_str(" ORDER BY p.created_at DESC NULLS LAST, p.id ASC");
+    }
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
+
+    let mut candidates: Vec<(String, f64, Option<i64>, Option<String>)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let post_id: String = row.get(0)?;
+        let text: String = row.get(1)?;
+        let note_text: String = row.get(2)?;
+        let link_titles: String = row.get(3)?;
+        let alt_text: String = row.get(4)?;
+        let author_name: String = row.get(5)?;
+        let author_handle: String = row.get(6)?;
+        let created_at: Option<i64> = row.get(7)?;
+
+        let at_handle = if check_at_handle && !author_handle.is_empty() {
+            Some(format!("@{author_handle}"))
+        } else {
+            None
+        };
+
+        let mut total_count = 0usize;
+        let mut best_weight = 0.0f64;
+        let mut snippet: Option<String> = None;
+
+        let fields: [(&str, f64); 6] = [
+            (&text, 60.0),
+            (&note_text, 50.0),
+            (&link_titles, 40.0),
+            (&alt_text, 30.0),
+            (&author_name, 20.0),
+            (&author_handle, 15.0),
+        ];
+
+        for (raw_field, weight) in fields {
+            if raw_field.is_empty() {
+                continue;
+            }
+            let lower = raw_field.to_lowercase();
+            let (count, span) = find_exact_matches(&lower, &needle_lower);
+            if count > 0 {
+                total_count += count;
+                if weight > best_weight {
+                    best_weight = weight;
+                }
+                if snippet.is_none() {
+                    if let Some((start, end)) = span {
+                        snippet = Some(build_exact_snippet(raw_field, &lower, start, end, open, close));
+                    }
+                }
+            }
+        }
+
+        if let Some(ref at_raw) = at_handle {
+            let at_lower = at_raw.to_lowercase();
+            let (count, span) = find_exact_matches(&at_lower, &needle_lower);
+            if count > 0 {
+                total_count += count;
+                if 15.0 > best_weight {
+                    best_weight = 15.0;
+                }
+                if snippet.is_none() {
+                    if let Some((start, end)) = span {
+                        snippet = Some(build_exact_snippet(at_raw, &at_lower, start, end, open, close));
+                    }
+                }
+            }
+        }
+
+        if total_count == 0 {
+            continue;
+        }
+
+        let score = best_weight + (total_count.min(20) as f64);
+        candidates.push((post_id, score, created_at, snippet));
+        if post_sort.is_some() && candidates.len() >= limit {
+            break;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    if post_sort.is_none() {
+        candidates.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| cmp_opt_desc(a.2, b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        candidates.truncate(limit);
+    }
+
+    let ordered = candidates
+        .into_iter()
+        .map(|(id, score, _, snippet)| (id, score, vec!["exact".to_owned()], snippet))
+        .collect();
+    load_hits(conn, ordered)
 }
 
 /// Turn free text into a safe FTS5 MATCH expression.
@@ -878,6 +1212,94 @@ mod tests {
         assert_eq!(
             ids(&search_sorted_in(conn, "rust", Some(&folder.id), SearchSort::OldestPosted, 10).unwrap()),
             vec!["1", "2"]
+        );
+    }
+
+    #[test]
+    fn exact_match_enforces_whole_word_and_exact_phrase_and_punctuation() {
+        let l = crate::db::Library::open_in_memory().unwrap();
+        let conn = l.conn();
+
+        let body = json!({ "data": { "bookmark_timeline_v2": { "timeline": { "instructions": [
+            { "type": "TimelineAddEntries", "entries": [
+                { "entryId": "tweet-1", "sortIndex": "500",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "1", "Mon Jan 01 00:00:00 +0000 2024", 10, Some("100"),
+                        "Using AI agents with open-ai tools"
+                    ) } } } },
+                { "entryId": "tweet-2", "sortIndex": "400",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "2", "Tue Jan 02 00:00:00 +0000 2024", 20, Some("200"),
+                        "He said wait until daily build finishes"
+                    ) } } } },
+                { "entryId": "tweet-3", "sortIndex": "300",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "3", "Wed Jan 03 00:00:00 +0000 2024", 30, Some("300"),
+                        "Using Claude Code daily for coding"
+                    ) } } } },
+                { "entryId": "tweet-4", "sortIndex": "200",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "4", "Thu Jan 04 00:00:00 +0000 2024", 40, Some("400"),
+                        "Claude writes great code and myclaude codebase"
+                    ) } } } },
+                { "entryId": "tweet-5", "sortIndex": "100",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "5", "Fri Jan 05 00:00:00 +0000 2024", 50, Some("500"),
+                        "Buying $NVDA and learning C++ templates, NVDA vs C"
+                    ) } } } }
+            ]}
+        ]}}}}).to_string();
+        store_payload(conn, &body, Some("Bookmarks"), SOURCE_IMPORT, 1000).unwrap();
+
+        // Whole-word exact match for "ai": matches post 1 ("AI" + "open-ai"), skips "said"/"wait"/"daily".
+        let ai_hits = search_with_options(conn, "ai", None, SearchSort::Relevance, true, 10).unwrap();
+        assert_eq!(ids(&ai_hits), vec!["1"]);
+        assert!(ai_hits[0].matched.contains(&"exact".to_string()));
+        let snip = ai_hits[0].snippet.as_deref().unwrap_or("");
+        assert!(snip.contains(SNIPPET_OPEN) && snip.contains(SNIPPET_CLOSE));
+
+        // Multi-word exact phrase: explicit toggle & automatic "..." quotes both match only post 3.
+        assert_eq!(
+            ids(&search_with_options(conn, "claude code", None, SearchSort::Relevance, true, 10).unwrap()),
+            vec!["3"]
+        );
+        assert_eq!(
+            ids(&search_with_options(conn, "\"claude code\"", None, SearchSort::Relevance, false, 10).unwrap()),
+            vec!["3"]
+        );
+
+        // Punctuation queries match verbatim and do not match bare tokens without punctuation.
+        assert_eq!(
+            ids(&search_with_options(conn, "$NVDA", None, SearchSort::Relevance, true, 10).unwrap()),
+            vec!["5"]
+        );
+        assert_eq!(
+            ids(&search_with_options(conn, "C++", None, SearchSort::Relevance, true, 10).unwrap()),
+            vec!["5"]
+        );
+
+        // Exact @handle query matches the author handle ("user" on tweet_with_meta).
+        assert_eq!(
+            ids(&search_with_options(conn, "@user", None, SearchSort::OldestPosted, true, 10).unwrap()),
+            vec!["1", "2", "3", "4", "5"]
+        );
+
+        // Exact match composes with sorting and folder scoping.
+        let folder = crate::categories::create(conn, None, "Notes", "").unwrap();
+        crate::categories::file_manual(conn, "1", &folder.id).unwrap();
+        crate::categories::file_manual(conn, "3", &folder.id).unwrap();
+        assert_eq!(
+            ids(&search_with_options(conn, "daily", None, SearchSort::NewestPosted, true, 10).unwrap()),
+            vec!["3", "2"]
+        );
+        assert_eq!(
+            ids(&search_with_options(conn, "using", Some(&folder.id), SearchSort::NewestPosted, true, 10).unwrap()),
+            vec!["3", "1"]
         );
     }
 }

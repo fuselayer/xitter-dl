@@ -1006,18 +1006,36 @@
   }
 
   .row.drop-ready {
-    transition: transform 120ms ease, background 120ms ease, box-shadow 120ms ease;
+    transition:
+      transform 160ms cubic-bezier(0.22, 1.35, 0.36, 1),
+      background 130ms ease,
+      box-shadow 150ms ease;
   }
 
   .row.drop-hover {
-    background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
-    box-shadow: inset 0 0 0 1.5px var(--accent);
-    transform: scale(1.015);
+    background: color-mix(in srgb, var(--accent) 18%, var(--bg-elevated));
+    box-shadow:
+      inset 0 0 0 1.5px var(--accent),
+      0 4px 14px -4px color-mix(in srgb, var(--accent) 35%, transparent);
+    transform: translateX(2px) scale(1.022);
   }
 
   .row.drop-flash {
-    background: color-mix(in srgb, var(--repost) 20%, var(--bg-elevated));
+    background: color-mix(in srgb, var(--repost) 22%, var(--bg-elevated));
     box-shadow: inset 0 0 0 1.5px var(--repost);
+    animation: drop-catch 360ms cubic-bezier(0.22, 1.4, 0.36, 1);
+  }
+
+  @keyframes drop-catch {
+    0% {
+      transform: scale(1.03);
+    }
+    45% {
+      transform: scale(0.975);
+    }
+    100% {
+      transform: scale(1);
+    }
   }
 
   .drop-badge {
@@ -1326,8 +1344,12 @@
 
   @media (prefers-reduced-motion: reduce) {
     .row,
-    .ghost {
+    .ghost,
+    .row.drop-ready {
       transition: none;
+    }
+    .row.drop-flash {
+      animation: none;
     }
   }
 </style>

@@ -661,15 +661,17 @@ fn search(
     limit: usize,
     category: Option<String>,
     sort: Option<xdl_core::search::SearchSort>,
+    exact: Option<bool>,
 ) -> Result<Vec<SearchHit>, String> {
     let lib = state.reader()?;
     // The library default uses U+0001/U+0002 delimiters so the frontend builds
     // DOM nodes instead of parsing HTML — see `xdl_core::search::SNIPPET_OPEN`.
-    xdl_core::search::search_sorted_in(
+    xdl_core::search::search_with_options(
         lib.conn(),
         &query,
         category.as_deref(),
         sort.unwrap_or_default(),
+        exact.unwrap_or(false),
         limit,
     )
     .map_err(err)

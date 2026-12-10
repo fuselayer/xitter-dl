@@ -127,8 +127,9 @@ export async function search(
   limit = 50,
   category: string | null = null,
   sort: SearchSort = 'relevance',
+  exact = false,
 ): Promise<SearchHit[]> {
-  return invoke<SearchHit[]>('search', { query, limit, category, sort });
+  return invoke<SearchHit[]>('search', { query, limit, category, sort, exact });
 }
 
 export async function stats(): Promise<LibraryStats> {

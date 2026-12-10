@@ -1,267 +1,173 @@
 # xitter-dl
 
-A local-first library for your X bookmarks. A companion userscript reads the
-bookmarks X already sends your own browser, hands them to a desktop app over
-loopback, and they land in a single SQLite file you can search offline in
-milliseconds.
+A local-first archive and reader for your X (Twitter) bookmarks. Unlike scrapers or SaaS bookmark managers, **xitter-dl** uses zero X APIs, OAuth tokens, or cloud sync: a tiny userscript passively clones the GraphQL responses your own browser already received on `x.com` and sends them over loopback (`127.0.0.1`) to a native desktop app, saving everything in one offline SQLite database you own forever.
 
-No API, no OAuth, no scraping service, no cloud, no account, no recurring cost.
+- **Zero X API, zero credentials.** Clones `fetch`/`XHR` responses inside your own Firefox or Chrome session — never touches `auth_token` or `ct0`, and never sends timeline requests on its own.
+- **One portable SQLite database.** Every bookmark, quoted post, raw GraphQL payload, folder assignment, and search index lives in `%APPDATA%\xitter-dl\library.sqlite` beside content-addressed `media/` thumbnails.
+- **Instant offline search.** Dual SQLite FTS5 indexes (`unicode61` BM25 + `trigram` substring/CJK fused with Reciprocal Rank Fusion), exact whole-word / `"phrase"` matching (`“”`), folder scoping, and 7 sort orders.
+- **Full X Articles and embeds.** Passively archives full article bodies, formatting, inline images, and embedded tweets for offline reading whenever you open an article on X.
+- **Compact native desktop app + CLI.** Built with Rust, Tauri 2, and Svelte 5 (~13.9 MB desktop binary, ~3.3 MB `xdl` CLI) with no Electron overhead and no background daemon when closed.
+- **Folders, drag-and-drop, and optional AI filing.** Organize posts across multiple nested folders by dragging tweets onto folders/tabs, `Ctrl+clicking`, or letting a JEV model classify posts using your folder descriptions.
 
----
+```text
+┌────────────────────────┐     loopback HTTP      ┌─────────────────────────────┐
+│ Your browser on x.com  │ ───(127.0.0.1 only)──► │ xitter-dl desktop app       │
+│  • Clones timeline JSON│     Bearer-authed      │  • SQLite + FTS5 + media/   │
+│  • Fetches small thumbs│                        │  • Only listens while open  │
+└────────────────────────┘                        └─────────────────────────────┘
+```
 
-## What it does
-
-- **Captures your bookmarks** as X serves them to your own browser, including
-  quoted posts and the preview images the timeline draws.
-- **Searches them offline** with SQLite FTS5 — whole-word, prefix and phrase
-  queries in milliseconds.
-- **Files them into folders** you define, by drag and drop, with a description
-  per folder that a JEV model uses to decide where each post belongs.
-- **Stays current as you browse** — new captures appear in the window while it
-  is open, and a refresh never collapses a scrolled feed.
-- **Keeps everything on disk** in one library file, plus a media directory,
-  that you can copy or back up at any time.
-
----
-
-## Requirements
-
-- Windows 10 or later.
-- To build from source: the Rust toolchain (MSVC), Node 20+ and pnpm.
-
-## Building
+Import a captured GraphQL payload, search offline, and inspect your library from the CLI (`xdl`):
 
 ```powershell
-cargo fetch
-cd ui; pnpm install; cd ..
+xdl import .\fixtures\bookmarks-page.json
+# imported 1 file(s): 4 seen, 4 new, 0 already present
+# library now holds 4 bookmarks across 4 posts
 
-cd ui; pnpm build; cd ..
+xdl search "bookmarked"
+# 1843712994563928064  @author0  20:12 · 2026-10-07
+#     A plain [bookmarked] post.
+#     [unicode61+trigram]  (1 result(s))
+```
+
+## Contents
+
+- [Getting started](#getting-started)
+- [Using xitter-dl](#using-xitter-dl)
+- [Command line (`xdl`)](#command-line-xdl)
+- [Data and privacy](#data-and-privacy)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
+---
+
+## Getting started
+
+### Prerequisites
+
+- **Windows 10 or later**
+- **Browser extensions:** Tampermonkey or Violentmonkey in Firefox or Chrome
+- **Build tools (from source):** Rust toolchain (MSVC), Node.js 20+, and `pnpm`
+
+### 1. Build and launch
+
+```powershell
+git clone https://github.com/fuselayer/xitter-dl.git
+cd xitter-dl
+
+cargo fetch
+pnpm --dir ui install
+pnpm --dir ui build
+
 cargo build --release -p xitter-dl-app --features custom-protocol
+cargo build --release -p xitter-dl-cli   # optional CLI binary (target\release\xdl.exe)
+
 .\target\release\xitter-dl.exe
 ```
 
-The release build embeds the frontend. A **debug** build instead loads
-`http://localhost:5273`, so it needs `pnpm tauri dev` running; on its own it
-shows `ERR_CONNECTION_REFUSED`.
+> **Note:** On Windows hosts that restrict unsigned local `.ps1` scripts or share a pinned repo environment, prefix Cargo/pnpm commands with `.\scripts\dev.cmd` (for example `.\scripts\dev.cmd cargo build --release -p xitter-dl-app --features custom-protocol`). Debug builds expect the Vite dev server on `http://localhost:5273` (`pnpm --dir ui dev`) and show `ERR_CONNECTION_REFUSED` on their own — always use `--release ... --features custom-protocol` for a standalone binary.
 
-## Your library
+### 2. Connect your browser
 
-One SQLite file holds everything:
+1. **Install the userscript:** Open `xitter-dl` and click **Install userscript** in the left rail (or install [`userscript/xitter-dl-capture.user.js`](https://raw.githubusercontent.com/fuselayer/xitter-dl/main/userscript/xitter-dl-capture.user.js) in Tampermonkey/Violentmonkey). The in-app button serves the bundled script over a short-lived local `127.0.0.1` URL so installs and future updates happen in one click.
+2. **Open X Bookmarks:** Visit `https://x.com/i/bookmarks` (or `https://x.com/i/history`).
+3. **Pair once:** Click the small `xitter-dl` pill in the bottom-right corner and click **Connect**, then click **Approve** inside the desktop window (or enter the 8-character code from **Connect browser** / **Add browser**).
+4. **Scroll:** As you browse your bookmarks, posts and `?name=small` thumbnails stream into your local library automatically.
 
-| | |
+Pairing survives restarts, browser updates, and app updates. You only re-pair if you click **Unpair**, clear userscript storage, or add another browser via **Add browser**.
+
+---
+
+## Using xitter-dl
+
+### Search and sorting
+
+- **Live full-text search:** Press `/` to focus the search box (`Esc` to clear). Search matches across post text, long-form notes, author names/handles, alt text, and link card titles.
+- **Exact-match mode:** Toggle the **`“”`** button inside the search bar — or wrap any query in double quotes (`"claude code"`) — for case-insensitive whole-word and exact-phrase matching (`"ai"` matches `AI` and `open-ai` without matching `said` or `wait`).
+- **Folder scope and sorting:** Search filters to the currently open folder by default (with a one-click **Search all** toggle), and both feeds and search results can be sorted by **Best match** (search), **Bookmark order**, **Newest posted**, **Oldest posted**, **Most liked**, **Most viewed**, or **Recently filed**.
+
+### Folders, multi-tagging, and drag-and-drop
+
+- **Folder tabs & tree:** Top-level folders appear in the sticky tab strip above the feed; nested subfolders live in the right rail. Selecting a parent folder includes all child folders, and switching folders preserves your scroll position.
+- **Edit the tree:** Drag folders onto each other in the right rail to nest them, drag above/below to reorder, or double-click a folder to rename it and edit its classification description.
+- **Drag tweets onto folders:** Grab any tweet row by its avatar, header, or card padding and drop it onto a folder in the right rail or a tab at the top (hold `Shift` while dropping to move it out of the current folder instead of adding an extra tag).
+- **Quick tagger:** **Ctrl+click** (or **Cmd+click**) any post row — or click its tag button — to assign multiple folders or create a new root folder inline. Manual tags are marked and preserved across AI classification runs.
+
+### X Articles, media, and themes
+
+- **Offline X Article reader:** Opening an article on `x.com` lets the userscript capture its full body, formatting, inline media, and embedded tweets (`TweetResultsByRestIds`) so you can read the complete article offline in a modal.
+- **Thumbnails without bloat:** Only `?name=small` previews (680 px wide, ~47 kB per image) and avatars are cached under `media\<sha256>.<ext>` — never multi-hundred-megabyte full videos or `?name=orig` files. Clicking an image opens a full-bleed lightbox.
+- **Themes:** Switch between **Auto** (follows Windows), **Light**, **Dim**, and **Black** (Lights out) in the bottom-left rail.
+
+### Optional AI auto-classification
+
+In **Settings → Classification**, configure an OpenAI/JEV-compatible endpoint and API key. Posts are filed into folders using the folder descriptions you wrote, along with confidence and fit scores.
+
+| Provider | Endpoint | Default / Free model | Notes |
+|---|---|---|---|
+| **BeatAPI** | `api.beatapi.io/v1` | `jev-1.14-free` | Free model with vision; 1 req/min default (10 req/min after top-up) |
+| **TypeSafe** | `api.typesafe.ai` | `jev-latest` | 200 req/min default; billed per input token |
+| **OpenCode Zen** | `opencode.ai/zen` | `jev-1.13-free` | Free tier is rate-limited |
+| **Custom** | User-configured HTTPS URL | — | Any host serving the `/v1/systemone` endpoint |
+
+- **Keys stay in Windows Credential Manager:** API keys are never written to `settings.json` and cannot be read back by the UI.
+- **Capped, resumable runs:** Choose **File N posts** (`25`, `100`, `250`, `500`, or `all`). Runs pace themselves under your configured requests-per-minute limit, handle `429` rate limits with a countdown, and can be stopped cleanly at any point.
+- **Smart re-evaluation:** Editing a folder's description marks old classifier verdicts stale automatically; **Unsorted** gives ambiguous links a safe fallback. Manual tags are never overwritten.
+
+### Manual import without the userscript
+
+Click **Import JSON** in the left rail and paste a raw `Bookmarks`, `TweetDetail`, or `tweet_results.result` GraphQL response copied from browser DevTools — everything is parsed and stored offline.
+
+---
+
+## Command line (`xdl`)
+
+The `xdl` binary shares the exact same core library and database path as the desktop app:
+
+| Command / Flag | Description |
 |---|---|
-| Default | `%APPDATA%\xitter-dl\library.sqlite` |
-| Override | `XITTER_DL_DB` |
-
-`bridge.json` sits beside it (pairing), and `media/` holds the cached previews
-and avatars. Back up that folder and you have backed up the library.
-
-The app and the command-line tool resolve the path the same way, so they always
-open the same file.
-
----
-
-## Setting up capture
-
-1. Start the app. The left rail shows the connection state.
-2. Install [`userscript/xitter-dl-capture.user.js`](https://raw.githubusercontent.com/fuselayer/xitter-dl/main/userscript/xitter-dl-capture.user.js)
-   in Tampermonkey or Violentmonkey. Install it from the raw URL rather than
-   pasting the file: Tampermonkey reads `@updateURL` from the copy it already
-   has, so a pasted script never updates itself.
-3. Ask the app for a pairing code (**Connect browser**), open
-   `https://x.com/i/history`, click the pill in the bottom-right corner and type
-   the code.
-
-The code is valid for two minutes. After pairing, capture survives restarts,
-browser updates and app updates. You re-pair only if you revoke the browser,
-reinstall the script, clear its storage, or add a second browser — **Add another
-browser** issues a fresh code without disturbing the ones already paired.
-
-Everything X sent while the bookmarks page was scrolled is stored locally; the
-script requests nothing from X's timeline and holds no X credential.
-
-### The pill
-
-The pill appears on every x.com page so it can always tell you what it is doing;
-capture itself only happens on the bookmarks routes (`/i/history`, and the older
-`/i/bookmarks`). Its panel names the route it read and whether that route counts
-as capturing, so a route that X has renamed is visible on screen instead of
-looking like a broken script.
-
-The Tampermonkey menu has switches for network hooks, thumbnails and debug
-logging, so they remain reachable even if the page is misbehaving.
+| `xdl import <PATH\|->` | Import a JSON payload, NDJSON stream, HAR archive, or directory (`-` reads stdin) |
+| `xdl search <QUERY...>` | Full-text search across the library with `[match]` highlights |
+| `xdl show <ID>` | Print a post, quoted tweet, card metadata, and media summary |
+| `xdl stats` | Print bookmark, post, author, media, payload, and removed counts |
+| `xdl bridge` | Run the loopback capture server in the foreground for debugging pairing/captures |
+| `xdl paths` | Print the resolved SQLite library path |
+| `--db <PATH>` / `XITTER_DL_DB` | Override the SQLite database path |
+| `--limit <N>` / `--json` | Control search result count (default `20`) or emit JSON output |
 
 ---
 
-## Using the app
+## Data and privacy
 
-### The feed
+All user data lives in one directory (override anytime via the `XITTER_DL_DB` environment variable):
 
-Every bookmark, newest first, with the preview the X timeline draws and the post
-text collapsed to five lines behind **Show more**. t.co links are drawn as the
-link they stand for. Search filters the feed as you type.
+| File / Folder | Purpose |
+|---|---|
+| `%APPDATA%\xitter-dl\library.sqlite` | Bookmarks, posts, raw JSON payloads, folders, FTS5 indexes, and blob index |
+| `%APPDATA%\xitter-dl\media\<sha256>.<ext>` | Deduplicated thumbnail and avatar cache |
+| `%APPDATA%\xitter-dl\bridge.json` | Persistent loopback pairing secret (local only) |
+| `%APPDATA%\xitter-dl\settings.json` | Provider/model configuration (no API keys) |
 
-Themes: **Default**, **Dim** and **Lights out**, or follow Windows.
+X's raw `tweet_results.result` JSON subtrees are stored verbatim so parser improvements apply retroactively to past captures without re-fetching. Back up that folder to back up your entire archive.
 
-### Folders
+### What xitter-dl will never do
 
-Folders are the tab strip under the page title: the open one is bold with an
-accent bar, and long names scroll sideways instead of being cut off. Selecting
-one filters the feed, and a parent includes everything in its children.
-
-The right rail is the editor. Drag one folder onto another to nest it, onto the
-top or bottom edge to reorder, onto the header to pull it back out. Double-click
-to rename. Each folder is a name plus a sentence saying what belongs in it —
-the sentence is what the classifier reads, so write it as the boundary between
-that folder and its neighbours.
-
-To file one post by hand, **Ctrl-click** (or Cmd-click) its row. A small dialog
-lists the folders — type to filter, arrows and Enter to pick, or type a name
-that does not exist yet and it is created at the root and used. A post filed
-this way says so on the row and is left alone by later classification runs; the
-dialog's **Remove from folder** puts it back in the queue. Ctrl-click the row
-again to move it somewhere else.
-
-### Classification (optional)
-
-**Settings → Classification** takes a provider, a model, a requests-per-minute
-figure and an API key.
-
-| Provider | Endpoint | Free option |
-|---|---|---|
-| BeatAPI | `api.beatapi.io/v1` | `jev-1.14-free` — free, reads images |
-| TypeSafe | `api.typesafe.ai` | `jev-latest` |
-| OpenCode Zen | `opencode.ai/zen` | `jev-1.13-free` |
-| Custom | any host serving the same API | — |
-
-The key goes to Windows Credential Manager. It is never written to
-`settings.json`, never sent to the window, and cannot be read back after saving
-— the field shows only `saved ••••1234`. Switching providers switches the key
-with it: each provider keeps its own.
-
-**Requests per minute** is the pace your account is allowed, and the app spaces
-requests to stay under it. BeatAPI's free model allows one successful request a
-minute; the preset fills that in. A run therefore takes about an hour and forty
-minutes for 100 posts — the panel tells you the estimate before you start, and
-the run is resumable, so stopping is never lossy. After a top-up, raise it to 10
-for a ten-minute run of 100.
-
-Press **File N posts** to start. It sends 25, 100, 250 or 500 posts (newest
-first) unless you choose *all*, because a library-wide run is a bill. While it
-runs the panel counts `filed / failed` as each post completes and shows the
-provider's own message the moment something goes wrong; a rate limit pauses and
-counts down, and **Stop** takes effect immediately.
-
-Each post is sent as `state` with one `choice` question over your folders —
-described by path and sentence, not by name alone — plus a `score` for how
-central the post is to the folder it lands in. An image-only post is sent as an
-image; a post with a picture and a paragraph is sent as text. Turn images off in
-Settings for a model without vision.
-
-**Unsorted** is created the first time you classify. It exists so the question
-has a way out: without it every post must land somewhere, and a bare link has
-nothing to be unsure about. It is an ordinary folder — rename it, nest it, empty
-it.
-
-Every verdict stores its confidence, score and model, together with a hash of
-the folder set it was answered under. Change any folder's description and every
-verdict goes stale, so the next run asks again with the new wording — which is
-the point of writing the descriptions carefully. A post that failed has no
-verdict and is retried next time. **Unsort everything** deletes all verdicts and
-leaves the folders alone, for when you want to start over.
-
-### Media
-
-A bookmark shows the preview the X timeline draws — `?name=small`, 680 px wide,
-about 47 kB — and nothing larger. No originals, no video, no audio: a bookmarks
-feed holds videos of hundreds of megabytes, and pulling those down implicitly is
-a bandwidth and disk decision you never made.
-
-- **Where** — `media\<sha256>.<ext>` beside the library. Content-addressed, so
-  the same picture on twenty bookmarks is one file.
-- **Avatars** — stored the same way, one file per account. Accounts X marks as
-  square (logos) are drawn slightly rounded rather than cropped into a circle.
-- **Gaps** — a bookmark captured before thumbnails existed shows a "not archived
-  yet" frame until the bookmarks page is scrolled again; that pass fills them in.
-
----
-
-## Command line
-
-`xdl` runs the whole pipeline without a window, against the same library:
-
-```powershell
-cargo run -p xitter-dl-cli -- import .\fixtures\tweet-simple.json
-cargo run -p xitter-dl-cli -- search "localfirst"
-cargo run -p xitter-dl-cli -- show 1843712994563928064
-cargo run -p xitter-dl-cli -- stats
-```
-
-`import` takes a file, a directory, NDJSON, or a HAR. `--db <path>` points any
-command at a different library file.
-
-`xdl bridge` runs the pairing receiver in the foreground and prints the code as
-it rotates — useful for diagnosing a browser that will not connect, without the
-window.
-
-## Importing without the script
-
-The app's **Import** button takes a pasted payload:
-
-1. Open `x.com/i/history`.
-2. DevTools → Network → filter `graphql` → find a `Bookmarks` request.
-3. Right-click → Copy → Copy response.
-4. Paste into the Import box.
-
-Nothing is sent anywhere; the payload is parsed and stored locally.
+- **No X API or OAuth.** Holds zero X credentials (`auth_token` or `ct0`).
+- **No headless browsers or scraping services.** Never runs Playwright, Puppeteer, Selenium, proxies, or automated pagination/clicking.
+- **No telemetry or cloud sync.** Nothing listens on any port when the desktop app is closed, and `127.0.0.1` loopback rejects non-loopback bindings. The single outbound HTTP client linked into Rust exists strictly for the optional user-configured classifier endpoint and never contacts X hosts.
 
 ---
 
 ## Troubleshooting
 
-**The pill is missing.** Check the browser's Tampermonkey dashboard that the
-script is installed and enabled for `x.com`. The console prints
-`[xitter-dl] <version> loaded` on every page; if that line is absent, the script
-is not running.
-
-**The pill is there but nothing arrives.** Its panel names the route it read and
-whether that route captures. Capture works on `/i/history` and `/i/bookmarks`;
-if X has moved the page again, that is what the panel will show.
-
-**"Add an API key in Settings first."** The classifier needs a key for the
-provider currently selected. Each provider keeps its own — switching the
-dropdown does not carry a key across.
-
-**HTTP 401 / invalid credential.** The saved key is not accepted by that
-provider. Paste a fresh one; **Clear key** removes it.
-
-**HTTP 429 / rate limited.** The account is being asked for more requests per
-minute than it allows. Lower **Requests per minute** in Settings to what the
-provider's plan states. A paused run counts down and continues on its own.
-
-**"Stop" says it is waiting.** A request already on the wire cannot be recalled;
-the run ends as soon as it returns.
-
-**Thumbnails show a frame that says "not archived yet".** Scroll the bookmarks
-page again to backfill previews for older captures.
+- **No capture pill on `x.com`:** Confirm Tampermonkey/Violentmonkey is installed and the script is enabled for `x.com`. Check DevTools console for `[xitter-dl] <version> loaded`.
+- **Pill appears, but bookmarks aren't arriving:** Open the pill to check the detected route. Capture runs on `/i/bookmarks`, `/i/history`, and tweet/article detail pages (`TweetDetail` / `TweetResultsByRestIds` only capture full articles and their embeds).
+- **Blank or missing thumbnails:** Posts captured before media caching backfill thumbnails automatically the next time you scroll past them on `x.com`.
+- **Classifier returns `401` or `429`:** Verify the API key for the currently selected provider in **Settings → Classification** (keys are scoped per provider), or lower **Requests per minute**.
+- **Debug build shows `ERR_CONNECTION_REFUSED`:** Start the UI dev server (`pnpm --dir ui dev`) or build the standalone release binary (`cargo build --release -p xitter-dl-app --features custom-protocol`).
 
 ---
 
-## Limits
+## License
 
-- **Thumbnails only.** No original images, no video, no audio.
-- **Folders are yours, not X's.** They are not X's interest tabs and nothing is
-  inferred about your account.
-- One library per app at a time; the CLI can open others with `--db`.
-
-## What this will never do
-
-No X API. No OAuth. No headless browser, Playwright, Puppeteer or Selenium. No
-`auth_token` or `ct0` anywhere near the Rust code. No backend-issued GraphQL. No
-third-party scraping API, proxies or residential IPs. No cloud sync, telemetry
-or phone-home.
-
-The app holds no X credential and cannot generate X traffic. One HTTP client is
-linked in, and it exists for exactly one caller: the classifier, pointed at the
-provider you configured. It knows no X host, and what it sends is your post text
-and the previews you allowed it to send.
+MIT — see [`Cargo.toml`](Cargo.toml).

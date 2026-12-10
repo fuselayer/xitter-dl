@@ -55,20 +55,33 @@
     post.filings?.length ? post.filings : post.filed ? [post.filed] : [],
   );
 
-  function maybeDragHeader(e: PointerEvent) {
+  function maybeDragTweet(e: PointerEvent) {
     if (!onDragHandleDown) return;
-    if ((e.target as HTMLElement | null)?.closest('a, button')) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'a, button, input, textarea, video, audio, [role="button"], [role="link"], .tweet-text',
+      )
+    ) {
+      return;
+    }
     onDragHandleDown(e, post);
   }
 </script>
 
-<article class="tweet {variant}" class:removed={post.removedAt !== null} class:dragging={dragging}>
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<article
+  class="tweet {variant}"
+  class:removed={post.removedAt !== null}
+  class:dragging={dragging}
+  data-post-id={post.id}
+  onpointerdown={maybeDragTweet}
+>
   <div
     class="gutter"
     class:draggable={!!onDragHandleDown}
     role="presentation"
     title={onDragHandleDown ? 'Drag onto a folder to file (Shift to move)' : undefined}
-    onpointerdown={(e) => onDragHandleDown?.(e, post)}
   >
     <Avatar
       name={t.author.name}
@@ -91,7 +104,7 @@
       </p>
     {/if}
 
-    <header class="byline" onpointerdown={maybeDragHeader} role="presentation">
+    <header class="byline">
       <a
         class="name"
         href="https://x.com/{t.author.handle}"
@@ -263,6 +276,10 @@
     /* X sets the cursor to pointer on a whole row in a list, because the row
        is a link. In the detail pane it is already open, so it is not. */
     cursor: default;
+    transition:
+      transform 200ms cubic-bezier(0.2, 0.9, 0.3, 1),
+      opacity 180ms ease,
+      filter 180ms ease;
   }
 
   .tweet.timeline:hover {
@@ -274,8 +291,9 @@
   }
 
   .tweet.dragging {
-    opacity: 0.35;
-    transition: opacity 120ms ease;
+    opacity: 0.22;
+    transform: scale(0.982);
+    filter: saturate(0.35);
   }
 
   .gutter {

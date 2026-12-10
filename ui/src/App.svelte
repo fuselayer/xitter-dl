@@ -20,6 +20,7 @@
   import TagModal from './lib/TagModal.svelte';
   import ArticleModal from './lib/ArticleModal.svelte';
   import Lightbox from './lib/Lightbox.svelte';
+  import DragTweet from './lib/DragTweet.svelte';
   import * as api from './lib/api';
   import {
     activePostDrag,
@@ -66,6 +67,7 @@
   let activeLabel = $state<string | null>(null);
   let sortOrder = $state<SortOrder>('bookmarkOrder');
   let searchSort = $state<SearchSort>('relevance');
+  let exactMatch = $state(false);
   let searchAllFolders = $state(false);
   let toast = $state<{ text: string; undo?: () => Promise<void> } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -108,10 +110,9 @@
   const list = $derived(hits ? hits.map((h) => h.post) : posts);
   const snippetFor = $derived((id: string) => hits?.find((h) => h.post.id === id)?.snippet ?? null);
   const dragActive = $derived(activePostDrag());
-  const dragExcerpt = $derived(
-    dragActive
-      ? dragActive.post.text.replace(/\s+/g, ' ').trim().slice(0, 88) || 'this bookmark'
-      : '',
+  const isExactActive = $derived(
+    exactMatch ||
+      (query.trim().length >= 3 && query.trim().startsWith('"') && query.trim().endsWith('"')),
   );
 
   // ── theme ────────────────────────────────────────────────────────────────
@@ -294,7 +295,7 @@
         ? activeCategory
         : null;
 
-    pulseDropCategory(categoryId);
+    setTimeout(() => pulseDropCategory(categoryId), 140);
     try {
       let view = await api.filePost(post.id, categoryId);
       if (moveFrom) {
@@ -496,6 +497,7 @@
     const q = query.trim();
     const scope = searchAllFolders ? null : activeCategory;
     const sort = searchSort;
+    const exact = exactMatch;
     const gen = ++searchGen;
     clearTimeout(searchTimer);
     if (!q) {
@@ -503,19 +505,19 @@
       hits = null;
       return;
     }
-    const onlySortChanged = q === lastSearchQuery;
+    const onlyControlsChanged = q === lastSearchQuery;
     lastSearchQuery = q;
-    if (onlySortChanged && scroller) scroller.scrollTop = 0;
+    if (onlyControlsChanged && scroller) scroller.scrollTop = 0;
     searchTimer = setTimeout(
       async () => {
         try {
-          const res = await api.search(q, 200, scope, sort);
+          const res = await api.search(q, 200, scope, sort, exact);
           if (gen === searchGen) hits = res;
         } catch (e) {
           if (gen === searchGen) error = String(e);
         }
       },
-      onlySortChanged ? 0 : 150,
+      onlyControlsChanged ? 0 : 150,
     );
     return () => clearTimeout(searchTimer);
   });
@@ -664,7 +666,7 @@
             <h1>{query ? 'Search' : (activeLabel ?? 'Bookmarks')}</h1>
             <p class="meta">
               {#if query}
-                {list.length} result{list.length === 1 ? '' : 's'} for “{query}”{#if activeCategory && !searchAllFolders} in {activeLabel}{/if}
+                {list.length} {isExactActive ? 'exact ' : ''}result{list.length === 1 ? '' : 's'} for “{query}”{#if activeCategory && !searchAllFolders} in {activeLabel}{/if}
               {:else if activeCategory}
                 {list.length}{!complete ? '+' : ''} in this folder
               {:else if libraryStats}
@@ -737,9 +739,21 @@
           {#if query}
             <h2>No results for “{query}”</h2>
             <p>
-              Search covers the full text of every saved post, including long-form
-              notes. Try another word, or press Esc to go back to the list.
+              {#if isExactActive}
+                Exact match requires whole words or the exact phrase. Try turning off
+                exact match for broader fuzzy search.
+              {:else}
+                Search covers the full text of every saved post, including long-form
+                notes. Try another word, or press Esc to go back to the list.
+              {/if}
             </p>
+            {#if exactMatch}
+              <div class="empty-actions">
+                <button class="ghost" onclick={() => (exactMatch = false)}>
+                  Try broad search
+                </button>
+              </div>
+            {/if}
           {:else if activeCategory}
             <h2>Nothing filed here yet</h2>
             <p>
@@ -815,6 +829,18 @@
             autocomplete="off"
             spellcheck="false"
           />
+          <button
+            type="button"
+            class="exact-toggle"
+            class:on={exactMatch}
+            aria-pressed={exactMatch}
+            title={exactMatch
+              ? 'Exact match on (click for broad search)'
+              : 'Toggle exact phrase / whole-word match (or wrap query in quotes)'}
+            onclick={() => (exactMatch = !exactMatch)}
+          >
+            “”
+          </button>
           {#if query}<button class="clear" onclick={() => (query = '')} title="Clear">×</button>{/if}
         </div>
 
@@ -889,7 +915,7 @@
         <section class="panel">
           <h3>Shortcuts</h3>
           <div class="keys">
-            <span class="keyrow"><kbd>Drag</kbd> Avatar onto a folder (<kbd>Shift</kbd> to move)</span>
+            <span class="keyrow"><kbd>Drag</kbd> Tweet onto a folder (<kbd>Shift</kbd> to move)</span>
             <span class="keyrow"><kbd>Ctrl</kbd> + click Tag / file a post</span>
             <span class="keyrow"><kbd>/</kbd> Focus search</span>
             <span class="keyrow"><kbd>Esc</kbd> Clear search, close panels</span>
@@ -938,27 +964,7 @@
     }}
   />
 
-  {#if dragActive}
-    <div
-      class="drag-card"
-      style={`transform: translate3d(${dragActive.x + 14}px, ${dragActive.y + 14}px, 0)`}
-      aria-hidden="true"
-    >
-      <div class="drag-who">@{dragActive.post.author.handle}</div>
-      <div class="drag-excerpt">{dragExcerpt}</div>
-      {#if dragActive.hoverLabel}
-        <div class="drag-target">
-          {#if dragActive.alreadyInHover}
-            ✓ Already in “{dragActive.hoverLabel}”
-          {:else if dragActive.shiftKey && activeCategory && activeCategory !== UNFILED_FILTER && activeCategory !== dragActive.hoverId}
-            → Move to “{dragActive.hoverLabel}”
-          {:else}
-            + Add to “{dragActive.hoverLabel}”
-          {/if}
-        </div>
-      {/if}
-    </div>
-  {/if}
+  <DragTweet {activeCategory} />
 
   {#if toast}
     <div class="toast" role="status">
@@ -1248,42 +1254,30 @@
     text-decoration: underline;
   }
 
-  .drag-card {
-    position: fixed;
-    top: 0;
-    left: 0;
-    z-index: 80;
-    pointer-events: none;
-    width: 240px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    border: 1px solid var(--accent);
-    background: var(--bg-elevated);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 38%);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .drag-who {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .drag-excerpt {
-    font-size: 12px;
-    line-height: 1.35;
+  .exact-toggle {
+    flex-shrink: 0;
+    padding: 3px 8px;
+    border-radius: 9999px;
+    border: 1px solid var(--border);
     color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1.1;
+    letter-spacing: -0.04em;
+    transition:
+      border-color 140ms ease,
+      color 140ms ease,
+      background 140ms ease;
   }
 
-  .drag-target {
-    margin-top: 2px;
-    font-size: 11px;
-    font-weight: 700;
+  .exact-toggle:hover {
+    color: var(--text-primary);
+    background: var(--bg-active);
+  }
+
+  .exact-toggle.on {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
     color: var(--accent);
   }
 

@@ -236,6 +236,9 @@
     white-space: nowrap;
     cursor: pointer;
     flex: none;
+    transition:
+      color 130ms ease,
+      transform 160ms cubic-bezier(0.22, 1.35, 0.36, 1);
   }
 
   .tab:hover {
@@ -249,11 +252,24 @@
 
   .tab.drop-hover {
     color: var(--accent);
-    transform: scale(1.04);
+    transform: translateY(-1px) scale(1.06);
   }
 
   .tab.drop-flash {
     color: var(--repost);
+    animation: tab-catch 360ms cubic-bezier(0.22, 1.4, 0.36, 1);
+  }
+
+  @keyframes tab-catch {
+    0% {
+      transform: scale(1.08);
+    }
+    45% {
+      transform: scale(0.96);
+    }
+    100% {
+      transform: scale(1);
+    }
   }
 
   /* X's indicator: a short rounded bar under the word, not a full-width rule. */
