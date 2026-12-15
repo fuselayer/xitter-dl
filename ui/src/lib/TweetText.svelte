@@ -80,7 +80,7 @@
   // and put back inside the same frame. Two synchronous layouts, no paint.
   $effect(() => {
     const node = body;
-    if (!node || clamp === 0) {
+    if (!node || clamp === 0 || !expandable) {
       overflowing = false;
       return;
     }

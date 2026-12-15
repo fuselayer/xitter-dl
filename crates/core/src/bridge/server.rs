@@ -83,6 +83,8 @@ pub struct CaptureReport {
     pub seen: usize,
     pub new: usize,
     pub updated: usize,
+    pub bookmarks_saved: usize,
+    pub bookmarks_imported: usize,
     /// Thumbnails stored from this batch.
     pub media: usize,
     /// The userscript version that sent this batch, from its `X-Xdl-Version`
@@ -118,6 +120,8 @@ impl CaptureReport {
             seen: s.stats.seen,
             new: s.stats.new,
             updated: s.stats.updated,
+            bookmarks_saved: s.stats.bookmarks_saved,
+            bookmarks_imported: s.stats.bookmarks_imported,
             media: s.stats.media,
             script_version,
             changed,
@@ -1181,7 +1185,12 @@ mod tests {
 
     #[test]
     fn authenticated_endpoints_report_bundled_script_version() {
-        let (mut b, pairing, _) = start_test_bridge();
+        let (mut b, pairing, _) = start_test_bridge_with(|_, _| {
+            let mut summary = ImportSummary::default();
+            summary.stats.bookmarks_saved = 1;
+            summary.stats.bookmarks_imported = 7;
+            Ok(summary)
+        });
         let secret = pairing.lock().unwrap().secret().to_string();
 
         let (s_status, body_status) = get(b.port(), "/v1/status", Some(&secret));
@@ -1198,6 +1207,8 @@ mod tests {
         assert_eq!(s_cap, 200);
         let v_cap: serde_json::Value = serde_json::from_str(&body_cap).unwrap();
         assert_eq!(v_cap["bundledScriptVersion"], script::bundled_script_version());
+        assert_eq!(v_cap["bookmarksSaved"], 1);
+        assert_eq!(v_cap["bookmarksImported"], 7);
 
         b.stop();
     }

@@ -1,4 +1,4 @@
-//! Asking a JEV provider which folder a post belongs in.
+//! Asking the selected classifier which folder a post belongs in.
 //!
 //! ## Why this module exists at all
 //!
@@ -10,10 +10,8 @@
 //!
 //! ## Provider agnostic by construction
 //!
-//! JEV is a model, not a vendor. TypeSafe and OpenCode Zen both serve it behind
-//! the same `/v1/systemone` shape, so the only per-vendor data is a base URL, a
-//! model name and a key. That data is configuration ([`ProviderConfig`]), not
-//! code: adding a third host is a preset, not a branch.
+//! The JEV gateways share the SystemOne protocol. OpenAI Decisions has its
+//! own wire format. Both feed the same folder selection and storage code.
 //!
 //! ## Structured in, structured out
 //!
@@ -31,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 pub mod client;
+mod decisions;
 pub mod run;
 
 pub use client::Client;
@@ -95,6 +94,14 @@ pub const PRESETS: &[Preset] = &[
         model: "jev-1.13-free",
         requests_per_minute: 200,
         note: "Free tier is limited; lower this if you see 429s.",
+    },
+    Preset {
+        id: "openai",
+        label: "OpenAI Decisions",
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-6-luna",
+        requests_per_minute: 60,
+        note: "Adjust the pace to your OpenAI project's rate limit.",
     },
     Preset {
         id: "custom",
@@ -188,12 +195,19 @@ impl ProviderConfig {
     /// Where requests go. A base that already ends in `/v1` (the convention the
     /// TypeSafe docs use) is not given a second one.
     pub fn endpoint(&self) -> String {
+        if self.is_decisions() {
+            return "https://api.openai.com/v1/decisions".into();
+        }
         let base = self.base_url.trim_end_matches('/');
         if base.ends_with("/v1") {
             format!("{base}/systemone")
         } else {
             format!("{base}/v1/systemone")
         }
+    }
+
+    fn is_decisions(&self) -> bool {
+        self.id == "openai"
     }
 }
 
@@ -234,7 +248,7 @@ pub fn criteria_of(cats: &[crate::categories::Category]) -> Result<BTreeMap<Stri
         return Err(Error::Invalid("make a folder first".into()));
     }
     if map.len() > 255 {
-        return Err(Error::Invalid("JEV accepts at most 255 choices".into()));
+        return Err(Error::Invalid("the classifier accepts at most 255 choices".into()));
     }
     Ok(map)
 }
@@ -377,13 +391,7 @@ pub fn build_body_with(
     image: Option<(&str, &str)>,
     unsorted_label: Option<&str>,
 ) -> serde_json::Value {
-    let category_instructions = match unsorted_label.map(str::trim).filter(|l| !l.is_empty()) {
-        Some(label) => format!(
-            "Choose the one folder this post belongs in. Judge by each folder's description, not by whether its name appears in the post. Choose “{label}” when no other folder's description fits, or when the post is only a link, an image, or a fragment with nothing to judge."
-        ),
-        None => "Choose the one folder this post belongs in. Judge by each folder's description, not by whether its name appears in the post.".to_string(),
-    };
-
+    let category_instructions = category_instructions(unsorted_label);
     let mut questions = serde_json::Map::new();
     questions.insert(
         CATEGORY_QUESTION.to_string(),
@@ -421,6 +429,14 @@ pub fn build_body_with(
     body
 }
 
+fn category_instructions(unsorted_label: Option<&str>) -> String {
+    let mut text = "Choose the one folder this post belongs in. Judge by each folder's description, not by whether its name appears in the post.".to_string();
+    if let Some(label) = unsorted_label.map(str::trim).filter(|label| !label.is_empty()) {
+        text.push_str(&format!(" Choose “{label}” when no other folder's description fits, or when the post is only a link, an image, or a fragment with nothing to judge."));
+    }
+    text
+}
+
 /// The provider's answer, reduced to what the database stores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
@@ -440,33 +456,10 @@ pub struct Outcome {
 /// mean filing a post under a name that does not exist), or a confidence that
 /// is not a number.
 pub fn parse_answer(value: &serde_json::Value, criteria: &BTreeMap<String, String>) -> Result<Outcome> {
-    let model = value
-        .get("model")
-        .and_then(|m| m.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
     let answer = value
         .get("answers")
         .and_then(|a| a.get(CATEGORY_QUESTION))
         .ok_or_else(|| Error::Network("the provider returned no category answer".into()))?;
-
-    let choice = answer
-        .get("choice")
-        .and_then(|c| c.as_str())
-        .ok_or_else(|| Error::Network("the category answer had no choice".into()))?
-        .to_string();
-
-    if !criteria.contains_key(&choice) {
-        return Err(Error::Network(format!(
-            "the provider chose “{choice}”, which is not one of your folders"
-        )));
-    }
-
-    let confidence = answer
-        .get("confidence")
-        .and_then(|c| c.as_f64())
-        .ok_or_else(|| Error::Network("the category answer had no confidence".into()))?;
 
     let probabilities = answer
         .get("probabilities")
@@ -484,6 +477,24 @@ pub fn parse_answer(value: &serde_json::Value, criteria: &BTreeMap<String, Strin
         .and_then(|s| s.get("score"))
         .and_then(|s| s.as_f64());
 
+    outcome_from(value, criteria, answer, score, probabilities)
+}
+
+fn outcome_from(
+    value: &serde_json::Value,
+    criteria: &BTreeMap<String, String>,
+    answer: &serde_json::Value,
+    score: Option<f64>,
+    probabilities: BTreeMap<String, f64>,
+) -> Result<Outcome> {
+    let model = value["model"].as_str().unwrap_or("unknown").to_owned();
+    let choice = answer["choice"].as_str()
+        .ok_or_else(|| Error::Network("the category answer had no choice".into()))?.to_owned();
+    if !criteria.contains_key(&choice) {
+        return Err(Error::Network(format!("the provider chose “{choice}”, which is not one of your folders")));
+    }
+    let confidence = answer["confidence"].as_f64()
+        .ok_or_else(|| Error::Network("the category answer had no confidence".into()))?;
     let usage = value.get("usage");
     let tokens = |key: &str| -> u64 {
         usage

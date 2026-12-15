@@ -17,13 +17,14 @@
 //! 2. **The page envelope is stored once, not per post.** A 200-tweet
 //!    bookmarks page duplicated into 200 rows wastes an order of magnitude of
 //!    disk for nothing.
-//! 3. **Flag removals, never `DELETE`.** The whole point is outliving X.
+//! 3. **Keep captured posts.** Flag upstream removals and archive the link when
+//!    the user removes a local bookmark.
 //! 4. **Re-import must be idempotent.** Every child table therefore has a
 //!    natural unique key, so a second import of the same file is a no-op
 //!    rather than a duplication.
 
 /// Increment when `MIGRATIONS` gains an entry.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// Migration 1 — the full initial schema.
 const M001_INITIAL: &str = r#"
@@ -367,6 +368,21 @@ CREATE INDEX post_categories_category ON post_categories(category_id);
 CREATE INDEX post_categories_post     ON post_categories(post_id);
 "#;
 
+/// Local removals survive later imports and captures, including writes from older builds.
+const M006_DELETED_BOOKMARKS: &str = r#"
+CREATE TABLE deleted_bookmarks (
+  post_id    TEXT PRIMARY KEY NOT NULL,
+  tweet_url  TEXT NOT NULL,
+  deleted_at INTEGER NOT NULL
+);
+
+CREATE TRIGGER skip_deleted_bookmark BEFORE INSERT ON bookmarks
+WHEN EXISTS (SELECT 1 FROM deleted_bookmarks WHERE post_id = NEW.post_id)
+BEGIN
+  SELECT RAISE(IGNORE);
+END;
+"#;
+
 /// SQL batches, applied in order. Append only — never edit a shipped entry,
 /// because a database in the wild has already run it.
 pub const MIGRATIONS: &[&str] = &[
@@ -375,6 +391,7 @@ pub const MIGRATIONS: &[&str] = &[
     M003_CATEGORIES,
     M004_FILING_SOURCE,
     M005_MULTI_CATEGORY_FILINGS,
+    M006_DELETED_BOOKMARKS,
 ];
 
 #[cfg(test)]
@@ -435,7 +452,7 @@ mod tests {
         .unwrap();
 
         let applied = crate::db::migrate(&mut conn).unwrap();
-        assert_eq!(applied, 1);
+        assert_eq!(applied, MIGRATIONS.len() - 4);
 
         // Existing filing survived, and adding a second folder for the same post works.
         conn.execute(

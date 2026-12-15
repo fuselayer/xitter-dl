@@ -280,7 +280,9 @@
         {:else}
           {info.pairedLabel ?? 'a browser'}
         {/if}
-        · {ago(info.lastCaptureAt)}
+        {#if info.lastCaptureAt != null}
+          <span class="last-seen">Last seen {ago(info.lastCaptureAt)}</span>
+        {/if}
       </p>
     {:else if paired}
       <p class="state">
@@ -333,7 +335,7 @@
       </div>
       <p class="meta">
         {#if secondsLeft > 0}New code in {secondsLeft}s{:else}Rotating…{/if} · type it
-        into the pill on x.com
+            into the xitter-dl menu on x.com
       </p>
       <p class="meta">Receiver {info.address}</p>
       <div class="row">
@@ -375,6 +377,10 @@
 </section>
 
 <style>
+  .last-seen {
+    display: block;
+  }
+
   .conn {
     display: flex;
     flex-direction: column;

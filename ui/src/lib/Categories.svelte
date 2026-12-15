@@ -29,6 +29,7 @@
   import { UNFILED_FILTER, type Category, type ClassifyProgress, type InferenceView } from './types';
   import * as api from './api';
   import Icon from './Icon.svelte';
+  import { formatCount } from './format';
   import { activePostDrag, flashedCategory } from './postDrag.svelte';
 
   interface Props {
@@ -681,7 +682,7 @@
       }}
     >
       <span class="name">All bookmarks</span>
-      <span class="n">{total}</span>
+      <span class="n">{formatCount(total)}</span>
     </div>
 
     <div
@@ -698,7 +699,7 @@
       }}
     >
       <span class="name">Unfiled</span>
-      <span class="n" class:zero={unfiled === 0}>{unfiled}</span>
+      <span class="n" class:zero={unfiled === 0}>{formatCount(unfiled)}</span>
     </div>
 
     {#if cats.length > 0}
@@ -741,7 +742,7 @@
           class:into={hover?.id === r.cat.id && hover.mode === 'into'}
           class:source={drag?.id === r.cat.id}
           class:drop-ready={!!draggingPost}
-          class:drop-hover={draggingPost?.hoverId === r.cat.id}
+          class:drop-hover={!draggingPost?.overTab && draggingPost?.hoverId === r.cat.id}
           class:drop-flash={flashCat === r.cat.id}
           data-drop-category={r.cat.id}
           data-drop-category-label={r.cat.label}
@@ -778,22 +779,22 @@
             </button>
           {/if}
           <span class="name">{r.cat.label}</span>
-          {#if draggingPost?.hoverId === r.cat.id}
+          {#if !draggingPost?.overTab && draggingPost?.hoverId === r.cat.id}
             <span class="drop-badge">
-              {#if draggingPost.alreadyInHover}
-                ✓ Tagged
-              {:else if draggingPost.shiftKey && active && active !== UNFILED_FILTER && active !== r.cat.id}
-                → Move
+              {#if draggingPost.shiftKey && active && active !== UNFILED_FILTER && active !== r.cat.id}
+                Move
+              {:else if draggingPost.alreadyInHover}
+                Tagged
               {:else}
-                + Add
+                Add
               {/if}
             </span>
           {:else if r.cat.own > 0 && r.cat.total !== r.cat.own}
             <span class="n sub" title="{r.cat.own} here, {r.cat.total} including subfolders">
-              {r.cat.own}/{r.cat.total}
+              {formatCount(r.cat.own)}/{formatCount(r.cat.total)}
             </span>
           {:else}
-            <span class="n" class:zero={r.cat.total === 0}>{r.cat.total}</span>
+            <span class="n" class:zero={r.cat.total === 0}>{formatCount(r.cat.total)}</span>
           {/if}
           <button
             class="kill"
@@ -851,6 +852,7 @@
           <select
             class="cap"
             bind:value={cap}
+            aria-label="Posts per filing run"
             title="How many posts this run may send — newest first"
           >
             <option value={25}>25</option>
@@ -870,30 +872,32 @@
       {/if}
       {#if infer.status.pending > 0 && undefinedFolders > 0}
         <p class="hint">
-          {undefinedFolders} folder{undefinedFolders === 1 ? ' has' : 's have'} no definition — JEV
-          sees only the name. Double-click one to describe what belongs in it.
+          {undefinedFolders} folder{undefinedFolders === 1 ? ' has' : 's have'} no description.
+          Double-click a folder to add one.
         </p>
       {/if}
-      {#if infer.status.filed > 0 && infer.status.pending > 0}
-        <button class="again" onclick={() => startClassify(true)} title="Re-run every post, not only the waiting ones">
-          or re-file everything
-        </button>
-      {/if}
       {#if infer.status.filed > 0}
-        <button
-          class="again"
-          onclick={unsortAll}
-          disabled={clearing}
-          title="Clear classifier filings and start clean. Manual tags and folders stay."
-        >
-          {#if clearing}
-            Clearing…
-          {:else if clearArmed}
-            Clear AI filings? Click again
-          {:else}
-            Clear AI filings
+        <div class="bulk-actions">
+          {#if infer.status.pending > 0}
+            <button class="again" onclick={() => startClassify(true)} title="Run filing again for every post">
+              Re-file everything
+            </button>
           {/if}
-        </button>
+          <button
+            class="again"
+            onclick={unsortAll}
+            disabled={clearing}
+            title="Clear classifier filings and keep manual tags and folders"
+          >
+            {#if clearing}
+              Clearing…
+            {:else if clearArmed}
+              Clear AI filings? Click again
+            {:else}
+              Clear AI filings
+            {/if}
+          </button>
+        </div>
       {/if}
     {/if}
     {#if note}<p class="note">{note}</p>{/if}
@@ -922,7 +926,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: 16px;
-    padding: 12px 16px 14px;
+    padding: 12px 16px 16px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1006,39 +1010,21 @@
   }
 
   .row.drop-ready {
-    transition:
-      transform 160ms cubic-bezier(0.22, 1.35, 0.36, 1),
-      background 130ms ease,
-      box-shadow 150ms ease;
+    transition: background-color 100ms ease-out;
   }
 
   .row.drop-hover {
-    background: color-mix(in srgb, var(--accent) 18%, var(--bg-elevated));
-    box-shadow:
-      inset 0 0 0 1.5px var(--accent),
-      0 4px 14px -4px color-mix(in srgb, var(--accent) 35%, transparent);
-    transform: translateX(2px) scale(1.022);
+    background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+    box-shadow: inset 2px 0 var(--accent);
   }
 
   .row.drop-flash {
-    background: color-mix(in srgb, var(--repost) 22%, var(--bg-elevated));
-    box-shadow: inset 0 0 0 1.5px var(--repost);
-    animation: drop-catch 360ms cubic-bezier(0.22, 1.4, 0.36, 1);
-  }
-
-  @keyframes drop-catch {
-    0% {
-      transform: scale(1.03);
-    }
-    45% {
-      transform: scale(0.975);
-    }
-    100% {
-      transform: scale(1);
-    }
+    background-color: color-mix(in srgb, var(--repost) 12%, var(--bg-elevated));
+    box-shadow: inset 2px 0 var(--repost);
   }
 
   .drop-badge {
+    order: 1;
     font-size: 11px;
     font-weight: 700;
     color: var(--accent);
@@ -1053,13 +1039,14 @@
   }
 
   .n {
+    order: 1;
     color: var(--text-secondary);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
 
   .n.zero {
-    opacity: 0.42;
+    opacity: 0.8;
   }
 
   .n.sub {
@@ -1118,7 +1105,8 @@
     opacity: 0;
   }
 
-  .row:hover .kill,
+  .row:not(.drop-ready):hover .kill,
+  .kill:focus-visible,
   .kill.armed {
     opacity: 1;
   }
@@ -1199,8 +1187,8 @@
   .hint {
     margin: 0;
     color: var(--text-secondary);
-    font-size: 11px;
-    line-height: 1.4;
+    font-size: 12px;
+    line-height: 16px;
   }
 
   /* ── drag feedback ────────────────────────────────────────────────────── */
@@ -1236,9 +1224,9 @@
   .classify {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin-top: 2px;
-    padding-top: 10px;
+    gap: 8px;
+    margin-top: 4px;
+    padding-top: 12px;
     border-top: 1px solid var(--border);
   }
 
@@ -1309,6 +1297,15 @@
     text-decoration: underline;
     cursor: pointer;
     align-self: flex-start;
+  }
+
+  .bulk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+    margin-top: 4px;
   }
 
   .stop {

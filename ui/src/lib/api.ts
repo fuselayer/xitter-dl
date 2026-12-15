@@ -43,6 +43,10 @@ export async function listBookmarks(
   return invoke<PostView[]>('list_bookmarks', { limit, offset, category, sort });
 }
 
+export function removeBookmark(postId: string): Promise<void> {
+  return invoke<void>('remove_bookmark', { postId });
+}
+
 // ── categories ──────────────────────────────────────────────────────────────
 // Each mutation answers with the whole tree: it is a few dozen rows, and a
 // partial answer is how two views end up disagreeing about what exists.
@@ -127,9 +131,8 @@ export async function search(
   limit = 50,
   category: string | null = null,
   sort: SearchSort = 'relevance',
-  exact = false,
 ): Promise<SearchHit[]> {
-  return invoke<SearchHit[]>('search', { query, limit, category, sort, exact });
+  return invoke<SearchHit[]>('search', { query, limit, category, sort });
 }
 
 export async function stats(): Promise<LibraryStats> {

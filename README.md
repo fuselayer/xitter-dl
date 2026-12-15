@@ -4,10 +4,11 @@ A local-first archive and reader for your X (Twitter) bookmarks. Unlike scrapers
 
 - **Zero X API, zero credentials.** Clones `fetch`/`XHR` responses inside your own Firefox or Chrome session — never touches `auth_token` or `ct0`, and never sends timeline requests on its own.
 - **One portable SQLite database.** Every bookmark, quoted post, raw GraphQL payload, folder assignment, and search index lives in `%APPDATA%\xitter-dl\library.sqlite` beside content-addressed `media/` thumbnails.
-- **Instant offline search.** Dual SQLite FTS5 indexes (`unicode61` BM25 + `trigram` substring/CJK fused with Reciprocal Rank Fusion), exact whole-word / `"phrase"` matching (`“”`), folder scoping, and 7 sort orders.
+- **Local bookmark removal.** Click the filled bookmark ribbon under a post and confirm **Remove bookmark**. The post disappears from feeds, folders, and search, including after re-import. The `deleted_bookmarks` table keeps its `post_id` as text, its `tweet_url` as `https://x.com/i/status/<post_id>`, and its `deleted_at` time in Unix seconds (UTC). Removal happens entirely on your device.
+- **Instant offline search.** Dual SQLite FTS5 indexes (`unicode61` BM25 + `trigram` substring/CJK fused with Reciprocal Rank Fusion), quoted phrase matching, folder scoping, and 7 sort orders.
 - **Full X Articles and embeds.** Passively archives full article bodies, formatting, inline images, and embedded tweets for offline reading whenever you open an article on X.
 - **Compact native desktop app + CLI.** Built with Rust, Tauri 2, and Svelte 5 (~13.9 MB desktop binary, ~3.3 MB `xdl` CLI) with no Electron overhead and no background daemon when closed.
-- **Folders, drag-and-drop, and optional AI filing.** Organize posts across multiple nested folders by dragging tweets onto folders/tabs, `Ctrl+clicking`, or letting a JEV model classify posts using your folder descriptions.
+- **Folders, drag-and-drop, and optional AI filing.** Organize posts across multiple nested folders by dragging tweets onto folders/tabs, `Ctrl+clicking`, or filing them with OpenAI Decisions or a JEV provider using your folder descriptions.
 
 ```text
 ┌────────────────────────┐     loopback HTTP      ┌─────────────────────────────┐
@@ -62,17 +63,19 @@ pnpm --dir ui build
 cargo build --release -p xitter-dl-app --features custom-protocol
 cargo build --release -p xitter-dl-cli   # optional CLI binary (target\release\xdl.exe)
 
-.\target\release\xitter-dl.exe
+.\scripts\install-windows.ps1
 ```
+
+Press **Win**, type **xitter-dl**, and press **Enter**. After each update, rebuild the UI and standalone executable, then run the install script again. It updates the same installed copy and verifies the Start menu shortcut. To use an existing installation folder, pass `-InstallDirectory` on the first run.
 
 > **Note:** On Windows hosts that restrict unsigned local `.ps1` scripts or share a pinned repo environment, prefix Cargo/pnpm commands with `.\scripts\dev.cmd` (for example `.\scripts\dev.cmd cargo build --release -p xitter-dl-app --features custom-protocol`). Debug builds expect the Vite dev server on `http://localhost:5273` (`pnpm --dir ui dev`) and show `ERR_CONNECTION_REFUSED` on their own — always use `--release ... --features custom-protocol` for a standalone binary.
 
 ### 2. Connect your browser
 
 1. **Install the userscript:** Open `xitter-dl` and click **Install userscript** in the left rail (or install [`userscript/xitter-dl-capture.user.js`](https://raw.githubusercontent.com/fuselayer/xitter-dl/main/userscript/xitter-dl-capture.user.js) in Tampermonkey/Violentmonkey). The in-app button serves the bundled script over a short-lived local `127.0.0.1` URL so installs and future updates happen in one click.
-2. **Open X Bookmarks:** Visit `https://x.com/i/bookmarks` (or `https://x.com/i/history`).
-3. **Pair once:** Click the small `xitter-dl` pill in the bottom-right corner and click **Connect**, then click **Approve** inside the desktop window (or enter the 8-character code from **Connect browser** / **Add browser**).
-4. **Scroll:** As you browse your bookmarks, posts and `?name=small` thumbnails stream into your local library automatically.
+2. **Open X:** Visit your timeline (`https://x.com/home`), any tweet/article page, or `https://x.com/i/bookmarks` (or `https://x.com/i/history`).
+3. **Pair once.** Click the xitter-dl feather near the bottom-right corner, choose **Connect to xitter-dl**, then click **Approve** in the desktop window. You can also enter the 8-character code from **Connect browser** or **Add browser**.
+4. **Browse & bookmark:** Click **Bookmark** on any post across your home timeline, tweet pages, profiles, search, or explore to save it live as you go, or scroll `/i/bookmarks` to backfill existing bookmarks and `?name=small` thumbnails into your local library automatically.
 
 Pairing survives restarts, browser updates, and app updates. You only re-pair if you click **Unpair**, clear userscript storage, or add another browser via **Add browser**.
 
@@ -83,7 +86,7 @@ Pairing survives restarts, browser updates, and app updates. You only re-pair if
 ### Search and sorting
 
 - **Live full-text search:** Press `/` to focus the search box (`Esc` to clear). Search matches across post text, long-form notes, author names/handles, alt text, and link card titles.
-- **Exact-match mode:** Toggle the **`“”`** button inside the search bar — or wrap any query in double quotes (`"claude code"`) — for case-insensitive whole-word and exact-phrase matching (`"ai"` matches `AI` and `open-ai` without matching `said` or `wait`).
+- **Exact search.** Type `"claude code"` or `“claude code”` to find that phrase, in order, ignoring case. Remove the quotes to return to broad search.
 - **Folder scope and sorting:** Search filters to the currently open folder by default (with a one-click **Search all** toggle), and both feeds and search results can be sorted by **Best match** (search), **Bookmark order**, **Newest posted**, **Oldest posted**, **Most liked**, **Most viewed**, or **Recently filed**.
 
 ### Folders, multi-tagging, and drag-and-drop
@@ -101,13 +104,14 @@ Pairing survives restarts, browser updates, and app updates. You only re-pair if
 
 ### Optional AI auto-classification
 
-In **Settings → Classification**, configure an OpenAI/JEV-compatible endpoint and API key. Posts are filed into folders using the folder descriptions you wrote, along with confidence and fit scores.
+In **Settings → Classification**, choose a provider and enter its API key. Posts are filed into folders using the folder descriptions you wrote, along with confidence and fit scores.
 
 | Provider | Endpoint | Default / Free model | Notes |
 |---|---|---|---|
 | **BeatAPI** | `api.beatapi.io/v1` | `jev-1.14-free` | Free model with vision; 1 req/min default (10 req/min after top-up) |
 | **TypeSafe** | `api.typesafe.ai` | `jev-latest` | 200 req/min default; billed per input token |
 | **OpenCode Zen** | `opencode.ai/zen` | `jev-1.13-free` | Free tier is rate-limited |
+| **OpenAI Decisions** | `api.openai.com/v1/decisions` | `gpt-6-luna` | Use a project API key from your linked organization. [Claim subscription credits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits) |
 | **Custom** | User-configured HTTPS URL | — | Any host serving the `/v1/systemone` endpoint |
 
 - **Keys stay in Windows Credential Manager:** API keys are never written to `settings.json` and cannot be read back by the UI.
@@ -161,8 +165,8 @@ X's raw `tweet_results.result` JSON subtrees are stored verbatim so parser impro
 ## Troubleshooting
 
 - **No capture pill on `x.com`:** Confirm Tampermonkey/Violentmonkey is installed and the script is enabled for `x.com`. Check DevTools console for `[xitter-dl] <version> loaded`.
-- **Pill appears, but bookmarks aren't arriving:** Open the pill to check the detected route. Capture runs on `/i/bookmarks`, `/i/history`, and tweet/article detail pages (`TweetDetail` / `TweetResultsByRestIds` only capture full articles and their embeds).
-- **Blank or missing thumbnails:** Posts captured before media caching backfill thumbnails automatically the next time you scroll past them on `x.com`.
+- **Bookmarks aren't arriving.** Click the feather to check the connection and see whether bookmarks are waiting to sync. Open xitter-dl if the app is offline. The menu shows the last new bookmark confirmed by the app, or the number newly imported while browsing Bookmarks. Under **More options** you can copy a short diagnostic summary or unpair the browser.
+- **Missing post or photos.** With the updated userscript enabled, open the saved post on X. If X marks that post as bookmarked, the script can recover it and retry missing previews. It leaves the original save time blank unless it observed the save. Scrolling through Bookmarks also fills in missing previews.
 - **Classifier returns `401` or `429`:** Verify the API key for the currently selected provider in **Settings → Classification** (keys are scoped per provider), or lower **Requests per minute**.
 - **Debug build shows `ERR_CONNECTION_REFUSED`:** Start the UI dev server (`pnpm --dir ui dev`) or build the standalone release binary (`cargo build --release -p xitter-dl-app --features custom-protocol`).
 

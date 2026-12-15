@@ -229,6 +229,12 @@ fn list_bookmarks(
     .map_err(err)
 }
 
+#[tauri::command]
+fn remove_bookmark(state: State<'_, AppState>, post_id: String) -> Result<(), String> {
+    let mut lib = state.writer.lock().map_err(|_| "database lock poisoned".to_string())?;
+    write::remove_bookmark(lib.conn_mut(), &post_id, xdl_core::now()).map_err(err)
+}
+
 // ── categories ───────────────────────────────────────────────────────────────
 //
 // Every mutation returns the whole list. The tree is small (tens of rows), the
@@ -1173,6 +1179,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_bookmarks,
+            remove_bookmark,
             categories_list,
             category_create,
             category_update,

@@ -34,6 +34,9 @@ pub struct IngestStats {
     pub new: usize,
     /// Tweets already present that we refreshed.
     pub updated: usize,
+    /// New bookmark rows, split by individual saves and timeline backfill.
+    pub bookmarks_saved: usize,
+    pub bookmarks_imported: usize,
     /// Page envelopes written (0 or 1 per payload).
     pub payloads: usize,
     /// Thumbnails stored (`media` records, or an import that carried blobs).
@@ -51,6 +54,8 @@ impl IngestStats {
         self.seen += other.seen;
         self.new += other.new;
         self.updated += other.updated;
+        self.bookmarks_saved += other.bookmarks_saved;
+        self.bookmarks_imported += other.bookmarks_imported;
         self.payloads += other.payloads;
         self.media += other.media;
         self.touched.extend(other.touched);
@@ -128,7 +133,7 @@ pub fn store_payload_value(
 
     // ── the tweets ───────────────────────────────────────────────────────
     for tweet in &extracted.tweets {
-        let is_new = upsert_tweet(
+        let is_new_post = upsert_tweet(
             conn,
             tweet,
             extracted.raw_of(&tweet.id),
@@ -136,12 +141,6 @@ pub fn store_payload_value(
             observed_at,
             0,
         )?;
-        if is_new {
-            stats.new += 1;
-        } else {
-            stats.updated += 1;
-        }
-        stats.touched.push(tweet.id.clone());
 
         conn.execute(
             "INSERT OR IGNORE INTO post_payloads (post_id, payload_id) VALUES (?1, ?2)",
@@ -152,15 +151,25 @@ pub fn store_payload_value(
         // bookmark. `TweetDetail` and home-timeline captures enrich posts but
         // must not claim the user bookmarked them.
         let is_bookmarks_op = op.map(is_bookmark_operation).unwrap_or(true);
-        if is_bookmarks_op {
+        let is_new_bookmark = if is_bookmarks_op {
             mark_bookmarked(
                 conn,
                 &tweet.id,
                 extracted.sort_index_of(&tweet.id),
                 None,
                 observed_at,
-            )?;
+            )?
+        } else {
+            false
+        };
+
+        stats.bookmarks_imported += usize::from(is_new_bookmark);
+        if is_new_post || is_new_bookmark {
+            stats.new += 1;
+        } else {
+            stats.updated += 1;
         }
+        stats.touched.push(tweet.id.clone());
     }
 
     Ok(stats)
@@ -353,7 +362,9 @@ pub fn is_bookmark_operation(op: &str) -> bool {
 /// wrap it in would put fabricated bytes in the table whose entire purpose is
 /// holding X's real bytes.
 ///
-/// Returns `None` if the value is not a tweet we can parse.
+/// Returns `None` if the value is not a tweet we can parse. The flag reports
+/// a new bookmark when requested, otherwise a new post. A locally removed
+/// bookmark can still have a post row without rejoining the library.
 #[allow(clippy::too_many_arguments)]
 pub fn store_tweet_value(
     conn: &Connection,
@@ -368,13 +379,15 @@ pub fn store_tweet_value(
         return Ok(None);
     };
 
-    let is_new = upsert_tweet(conn, &tweet, Some(raw_tweet), source, observed_at, 0)?;
+    let is_new_post = upsert_tweet(conn, &tweet, Some(raw_tweet), source, observed_at, 0)?;
 
-    if bookmarked {
-        mark_bookmarked(conn, &tweet.id, sort_index, bookmarked_at, observed_at)?;
-    }
+    let inserted = if bookmarked {
+        mark_bookmarked(conn, &tweet.id, sort_index, bookmarked_at, observed_at)?
+    } else {
+        is_new_post
+    };
 
-    Ok(Some((tweet.id, is_new)))
+    Ok(Some((tweet.id, inserted)))
 }
 
 /// Insert or refresh a tweet and everything hanging off it.
@@ -906,14 +919,23 @@ fn refresh_search_doc(conn: &Connection, tweet: &Tweet) -> Result<()> {
 /// `sort_index` is only written when we actually have one, and `bookmarked_at`
 /// keeps the earliest observation: seeing the same bookmark twice must not
 /// keep pushing its save time forward.
+///
+/// Returns `true` if a new `bookmarks` row was created.
 pub fn mark_bookmarked(
     conn: &Connection,
     post_id: &str,
     sort_index: Option<&str>,
     bookmarked_at: Option<i64>,
     observed_at: i64,
-) -> Result<()> {
-    conn.execute(
+) -> Result<bool> {
+    let existed: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM bookmarks WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let changed = conn.execute(
         "INSERT INTO bookmarks (post_id, bookmarked_at, sort_index, observed_at)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(post_id) DO UPDATE SET
@@ -924,6 +946,20 @@ pub fn mark_bookmarked(
             bookmarked_at = COALESCE(bookmarks.bookmarked_at, excluded.bookmarked_at)",
         params![post_id, bookmarked_at, sort_index, observed_at],
     )?;
+    Ok(changed > 0 && existed.is_none())
+}
+
+/// Archive the stable permalink and remove its local bookmark in the same transaction.
+pub fn remove_bookmark(conn: &mut Connection, post_id: &str, deleted_at: i64) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO deleted_bookmarks (post_id, tweet_url, deleted_at)
+         SELECT post_id, 'https://x.com/i/status/' || post_id, ?2
+           FROM bookmarks WHERE post_id = ?1",
+        params![post_id, deleted_at],
+    )?;
+    tx.execute("DELETE FROM bookmarks WHERE post_id = ?1", [post_id])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -998,6 +1034,60 @@ mod tests {
                 "entities":{{"urls":[]}}}}
             }}}}}}}}"#
         )
+    }
+
+    #[test]
+    fn removed_bookmark_stays_archived_through_import_and_capture() {
+        use crate::{categories, db::read, search};
+
+        let mut l = lib();
+        let id = "1987654321098765432";
+        let body = payload("archived phrase").replace("\"123\"", &format!("\"{id}\""));
+        store_payload(l.conn(), &body, Some("Bookmarks"), SOURCE_IMPORT, 100).unwrap();
+        store_payload(l.conn(), &payload("another bookmark"), Some("Bookmarks"), SOURCE_IMPORT, 100).unwrap();
+        let folder = categories::create(l.conn(), None, "Filed", "").unwrap();
+        categories::file_manual(l.conn(), id, &folder.id).unwrap();
+
+        remove_bookmark(l.conn_mut(), id, 200).unwrap();
+        remove_bookmark(l.conn_mut(), id, 300).unwrap();
+        remove_bookmark(l.conn_mut(), "999", 300).unwrap();
+        let stats = store_payload(l.conn(), &body, Some("Bookmarks"), SOURCE_IMPORT, 400).unwrap();
+        assert_eq!(stats.new, 0);
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let raw = value.pointer("/data/tweetResult/result").unwrap();
+        let (_, is_new) = store_tweet_value(l.conn(), raw, SOURCE_CAPTURE, 500, true, None, Some(500))
+            .unwrap().unwrap();
+        assert!(!is_new);
+
+        let archived: (String, String, i64) = l.conn().query_row(
+            "SELECT post_id, tweet_url, deleted_at FROM deleted_bookmarks", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(archived, (id.to_owned(), format!("https://x.com/i/status/{id}"), 200));
+        let count: i64 = l.conn().query_row("SELECT count(*) FROM deleted_bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(read::stats(l.conn()).unwrap().bookmarks, 1);
+        assert_eq!(read::list_bookmarks(l.conn(), 10, 0).unwrap()[0].tweet.id, "123");
+        assert!(read::get_post(l.conn(), id).unwrap().is_some());
+        assert!(read::list_bookmarks_in(l.conn(), Some(&folder.id), 10, 0).unwrap().is_empty());
+        assert_eq!(categories::list(l.conn()).unwrap()[0].total, 0);
+        for q in ["archived", "\"archived phrase\""] {
+            assert!(search::search(l.conn(), q, 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_removal_leaves_bookmark_active_and_archive_empty() {
+        let mut l = lib();
+        store_payload(l.conn(), &payload("hello"), Some("Bookmarks"), SOURCE_IMPORT, 100).unwrap();
+        l.conn().execute_batch(
+            "CREATE TRIGGER fail_removal BEFORE DELETE ON bookmarks
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        ).unwrap();
+        assert!(remove_bookmark(l.conn_mut(), "123", 200).is_err());
+        assert_eq!(l.count_bookmarks().unwrap(), 1);
+        let archived: i64 = l.conn().query_row("SELECT count(*) FROM deleted_bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(archived, 0);
     }
 
     #[test]
@@ -1268,6 +1358,50 @@ mod tests {
         assert_eq!(bookmarked_at, Some(5000), "save time was overwritten");
         assert_eq!(sort_index.as_deref(), Some("950"), "ordering should refresh");
         assert_eq!(observed_at, 9999, "last-seen should refresh");
+    }
+
+    #[test]
+    fn live_bookmark_of_existing_unbookmarked_post_reports_new_and_preserves_first_save_time() {
+        let l = lib();
+        // Post 123 first enters `posts` via an unbookmarked enrichment payload (e.g. quoted or embed).
+        store_payload(l.conn(), &payload("hello"), Some("TweetDetail"), SOURCE_CAPTURE, 1000).unwrap();
+
+        let raw: Value = serde_json::from_str(&payload("hello")).unwrap();
+        let raw_tweet = raw.pointer("/data/tweetResult/result").unwrap();
+
+        let (id, is_new) = store_tweet_value(
+            l.conn(),
+            raw_tweet,
+            SOURCE_CAPTURE,
+            5000,
+            true,
+            None,
+            Some(4999),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, "123");
+        assert!(is_new, "newly bookmarked existing post must report is_new = true");
+
+        let (id2, is_new2) = store_tweet_value(
+            l.conn(),
+            raw_tweet,
+            SOURCE_CAPTURE,
+            6000,
+            true,
+            None,
+            Some(5999),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id2, "123");
+        assert!(!is_new2, "re-bookmarking an already bookmarked post must report is_new = false");
+
+        let bookmarked_at: Option<i64> = l
+            .conn()
+            .query_row("SELECT bookmarked_at FROM bookmarks WHERE post_id='123'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bookmarked_at, Some(4999));
     }
 
     #[test]

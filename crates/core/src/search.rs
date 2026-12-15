@@ -219,13 +219,13 @@ pub fn search_with_options(
 /// exact-match mode cleanly. Unbalanced quotes remain handled by `fts_query`.
 fn extract_quoted_exact(input: &str) -> Option<&str> {
     let trimmed = input.trim();
-    if trimmed.len() >= 3 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = trimmed[1..trimmed.len() - 1].trim();
-        if !inner.is_empty() && !inner.contains('"') {
-            return Some(inner);
-        }
-    }
-    None
+    let inner = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.strip_suffix('"').filter(|s| !s.contains('"'))?
+    } else {
+        trimmed.strip_prefix('“')?.strip_suffix('”').filter(|s| !s.contains(['“', '”']))?
+    };
+    let phrase = inner.trim();
+    (!phrase.is_empty()).then_some(phrase)
 }
 
 /// Search bookmarks with explicit exact-match control, folder scope, sort
@@ -316,6 +316,7 @@ pub fn search_with_options_delims(
 #[derive(Debug, Clone, Copy, Default)]
 struct SortKeys {
     sort_index: Option<i64>,
+    bookmarked_at: Option<i64>,
     created_at: Option<i64>,
     like_count: i64,
     view_count: Option<i64>,
@@ -358,6 +359,7 @@ fn sort_candidates(
         let sql = format!(
             "SELECT p.id,
                     CAST(b.sort_index AS INTEGER),
+                    COALESCE(b.bookmarked_at, CASE WHEN p.source = 'capture' THEN b.observed_at END),
                     p.created_at,
                     p.like_count,
                     p.view_count,
@@ -374,20 +376,40 @@ fn sort_candidates(
                 id,
                 SortKeys {
                     sort_index: row.get(1)?,
-                    created_at: row.get(2)?,
-                    like_count: row.get(3)?,
-                    view_count: row.get(4)?,
-                    recently_filed: row.get(5)?,
+                    bookmarked_at: row.get(2)?,
+                    created_at: row.get(3)?,
+                    like_count: row.get(4)?,
+                    view_count: row.get(5)?,
+                    recently_filed: row.get(6)?,
                 },
             );
         }
     }
 
+    let bookmark_tier = |k: SortKeys| -> u8 {
+        if k.sort_index.is_none() && k.bookmarked_at.is_some() {
+            0
+        } else if k.sort_index.is_some() {
+            1
+        } else {
+            2
+        }
+    };
+
     ordered.sort_by(|a, b| {
         let ka = keys.get(&a.0).copied().unwrap_or_default();
         let kb = keys.get(&b.0).copied().unwrap_or_default();
         let ord = match sort {
-            SortOrder::BookmarkOrder => cmp_opt_desc(ka.sort_index, kb.sort_index)
+            SortOrder::BookmarkOrder => bookmark_tier(ka)
+                .cmp(&bookmark_tier(kb))
+                .then_with(|| {
+                    if ka.sort_index.is_none() && kb.sort_index.is_none() {
+                        cmp_opt_desc(ka.bookmarked_at, kb.bookmarked_at)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| cmp_opt_desc(ka.sort_index, kb.sort_index))
                 .then_with(|| cmp_opt_desc(ka.created_at, kb.created_at)),
             SortOrder::NewestPosted => {
                 cmp_opt_desc(ka.created_at, kb.created_at).then_with(|| b.0.cmp(&a.0))
@@ -511,7 +533,7 @@ fn load_hits(
         "SELECT p.id, p.raw_tweet, p.first_seen_at, p.last_seen_at, p.removed_at, p.source,
                 b.bookmarked_at, b.sort_index
            FROM posts p
-           LEFT JOIN bookmarks b ON b.post_id = p.id
+           JOIN bookmarks b ON b.post_id = p.id
           WHERE p.id = ?1",
     )?;
 
@@ -575,22 +597,18 @@ fn find_exact_matches(field_lower: &str, needle_lower: &str) -> (usize, Option<(
 
     let mut count = 0usize;
     let mut first_span = None;
-    for (start, matched) in field_lower.match_indices(needle_lower) {
-        let end = start + matched.len();
-        if first_word {
-            if let Some(prev) = field_lower[..start].chars().next_back() {
-                if is_word_char(prev) {
-                    continue;
-                }
-            }
+    let mut offset = 0;
+    while let Some(relative) = field_lower[offset..].find(needle_lower) {
+        let start = offset + relative;
+        let end = start + needle_lower.len();
+        let inside_left = first_word && field_lower[..start].chars().next_back().is_some_and(is_word_char);
+        let inside_right = last_word && field_lower[end..].chars().next().is_some_and(is_word_char);
+        if inside_left || inside_right {
+            // An invalid prefix can overlap a later, valid phrase.
+            offset = start + needle_lower.chars().next().unwrap().len_utf8();
+            continue;
         }
-        if last_word {
-            if let Some(next) = field_lower[end..].chars().next() {
-                if is_word_char(next) {
-                    continue;
-                }
-            }
-        }
+        offset = end;
         if first_span.is_none() {
             first_span = Some((start, end));
         }
@@ -1273,6 +1291,15 @@ mod tests {
             vec!["3"]
         );
 
+        assert_eq!(
+            ids(&search_with_options(conn, " “Claude Code” ", None, SearchSort::Relevance, false, 10).unwrap()),
+            vec!["3"]
+        );
+        assert_eq!(extract_quoted_exact("“  ”"), None);
+        assert_eq!(extract_quoted_exact("“two” “phrases”"), None);
+        assert_eq!(extract_quoted_exact("\"unfinished"), None);
+        assert_eq!(find_exact_matches("beta a a", "a a"), (1, Some((5, 8))));
+
         // Punctuation queries match verbatim and do not match bare tokens without punctuation.
         assert_eq!(
             ids(&search_with_options(conn, "$NVDA", None, SearchSort::Relevance, true, 10).unwrap()),
@@ -1301,5 +1328,44 @@ mod tests {
             ids(&search_with_options(conn, "using", Some(&folder.id), SearchSort::NewestPosted, true, 10).unwrap()),
             vec!["3", "1"]
         );
+    }
+
+    #[test]
+    fn search_bookmark_order_places_live_saves_above_backfilled_rows() {
+        let l = crate::db::Library::open_in_memory().unwrap();
+        let conn = l.conn();
+
+        let body = json!({ "data": { "bookmark_timeline_v2": { "timeline": { "instructions": [
+            { "type": "TimelineAddEntries", "entries": [
+                { "entryId": "tweet-1", "sortIndex": "900",
+                  "content": { "entryType": "TimelineTimelineItem", "itemContent": {
+                    "tweet_results": { "result": tweet_with_meta(
+                        "1", "Mon Jan 01 00:00:00 +0000 2024", 10, Some("100"),
+                        "Rust live-test item one"
+                    ) } } } }
+            ]}
+        ]}}}}).to_string();
+        store_payload(conn, &body, Some("Bookmarks"), SOURCE_IMPORT, 1000).unwrap();
+
+        let live_tweet = tweet_with_meta(
+            "2",
+            "Sun Dec 31 00:00:00 +0000 2023",
+            5,
+            Some("50"),
+            "Rust live-test item two",
+        );
+        crate::db::write::store_tweet_value(
+            conn,
+            &live_tweet,
+            SOURCE_IMPORT,
+            5000,
+            true,
+            None,
+            Some(5000),
+        )
+        .unwrap();
+
+        let hits = search_sorted_in(conn, "Rust", None, SearchSort::BookmarkOrder, 10).unwrap();
+        assert_eq!(ids(&hits), vec!["2", "1"]);
     }
 }

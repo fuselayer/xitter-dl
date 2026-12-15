@@ -193,7 +193,7 @@
         <p class="muted">{error ?? 'Loading…'}</p>
       {:else}
         <p class="lede">
-          Posts are filed by asking a JEV model which folder each one belongs in.
+          When you run filing, the selected provider receives the post and your folder descriptions.
           Your key is kept in Windows Credential Manager.
         </p>
 
@@ -208,7 +208,7 @@
 
         <label class="field">
           <span>Model</span>
-          <input bind:value={model} spellcheck="false" placeholder="jev-latest" />
+          <input bind:value={model} readonly={providerId === 'openai'} spellcheck="false" placeholder="Model name" />
         </label>
 
         <label class="field">
@@ -221,11 +221,14 @@
 
         <label class="field">
           <span>Base URL</span>
-          <input bind:value={baseUrl} spellcheck="false" placeholder="https://api.typesafe.ai" />
+          <input bind:value={baseUrl} readonly={providerId === 'openai'} spellcheck="false" placeholder="https://api.typesafe.ai" />
         </label>
 
         <label class="field">
           <span>API key</span>
+          {#if providerId === 'openai'}
+            <span class="muted">Use a project key from the OpenAI organization where you claimed your API credits.</span>
+          {/if}
           <input
             type="password"
             bind:value={keyDraft}

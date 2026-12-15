@@ -27,6 +27,7 @@ pub const CAPTURE_OPS: &[&str] = &[
     "BookmarkFolderTimeline",
     "TweetDetail",
     "TweetResultByRestId",
+    "TweetResultsByRestIds",
     "HomeTimeline",
     "HomeLatestTimeline",
     "UserTweets",
@@ -37,7 +38,14 @@ pub const CAPTURE_OPS: &[&str] = &[
 /// Operations that are structurally interesting but do not contain a post
 /// body. `CreateBookmark` is here because its *request variables* carry the
 /// tweet ID — the response is only a status stub (see PRD §6.5).
-pub const SIGNAL_OPS: &[&str] = &["CreateBookmark", "DeleteBookmark", "BookmarkFolderCreate"];
+pub const SIGNAL_OPS: &[&str] = &[
+    "CreateBookmark",
+    "BookmarkToFolder",
+    "BookmarkAddToFolder",
+    "CreateBookmarkToFolder",
+    "DeleteBookmark",
+    "BookmarkFolderCreate",
+];
 
 /// True if the URL is a GraphQL call at all.
 ///

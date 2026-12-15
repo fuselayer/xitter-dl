@@ -169,6 +169,9 @@ pub fn run(
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<RunReport> {
     let criteria = criteria_of(cats)?;
+    if client.config().is_decisions() && criteria.len() < 2 {
+        return Err(Error::Invalid("OpenAI Decisions needs at least two folders to choose between".into()));
+    }
     let hash = taxonomy_hash(cats);
     let model = client.config().model.clone();
     let unsorted_label = cats

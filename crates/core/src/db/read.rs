@@ -421,7 +421,17 @@ impl SortOrder {
     pub(crate) fn order_by_sql(self) -> &'static str {
         match self {
             SortOrder::BookmarkOrder => {
-                "CAST(b.sort_index AS INTEGER) DESC NULLS LAST, p.created_at DESC"
+                // A bookmarked status can arrive before its timeline position.
+                // Use its observation for ordering only, never as the save time.
+                "CASE \
+                   WHEN b.sort_index IS NULL AND (b.bookmarked_at IS NOT NULL OR p.source = 'capture') THEN 0 \
+                   WHEN b.sort_index IS NOT NULL THEN 1 \
+                   ELSE 2 \
+                 END ASC, \
+                 CASE WHEN b.sort_index IS NULL THEN COALESCE(b.bookmarked_at, \
+                      CASE WHEN p.source = 'capture' THEN b.observed_at END) END DESC NULLS LAST, \
+                 CAST(b.sort_index AS INTEGER) DESC NULLS LAST, \
+                 p.created_at DESC"
             }
             SortOrder::NewestPosted => "p.created_at DESC NULLS LAST, p.id DESC",
             SortOrder::OldestPosted => "p.created_at ASC NULLS LAST, p.id ASC",
@@ -848,5 +858,86 @@ mod tests {
         assert_eq!(et.author.handle, "emb");
         assert_eq!(et.author.avatar_blob.as_ref().unwrap().hash, h_ava);
         assert_eq!(et.media[0].blob.as_ref().unwrap().hash, h_pic);
+    }
+
+    #[test]
+    fn recovered_status_is_visible_without_inventing_a_save_time() {
+        let l = seeded();
+        let conn = l.conn();
+        let line = json!({
+            "kind": "bookmark", "v": 1, "op": "TweetDetail", "captured_at": 5000,
+            "bookmarked_at": null, "raw_tweet": tweet_result("77", "first recovered bookmark")
+        });
+        crate::import::ndjson::import_str(conn, &line.to_string(), 5000).unwrap();
+        let listed = list_bookmarks(conn, 10, 0).unwrap();
+        assert_eq!(listed[0].tweet.id, "77");
+        assert_eq!(listed[0].bookmarked_at, None);
+        let results = crate::search::search_sorted_in(
+            conn, "first", None, crate::search::SearchSort::BookmarkOrder, 10,
+        ).unwrap();
+        assert_eq!(results[0].post.tweet.id, "77");
+        crate::db::write::mark_bookmarked(conn, "77", Some("850"), None, 6000).unwrap();
+        let backfilled = list_bookmarks(conn, 10, 0).unwrap();
+        assert_eq!(backfilled[1].tweet.id, "77");
+        assert_eq!(backfilled[1].bookmarked_at, None);
+    }
+
+    #[test]
+    fn live_saved_bookmarks_appear_at_top_until_backfilled_with_sort_index() {
+        let l = seeded();
+        let conn = l.conn();
+
+        // Older post 10 saved live (no sort_index yet, newer bookmarked_at = 5000).
+        crate::db::write::store_tweet_value(
+            conn,
+            &tweet_result("10", "live-older-save"),
+            SOURCE_IMPORT,
+            5000,
+            true,
+            None,
+            Some(5000),
+        )
+        .unwrap();
+
+        // Post 11 saved live even more recently (bookmarked_at = 6000).
+        crate::db::write::store_tweet_value(
+            conn,
+            &tweet_result("11", "live-newest-save"),
+            SOURCE_IMPORT,
+            6000,
+            true,
+            None,
+            Some(6000),
+        )
+        .unwrap();
+
+        // Undated import with neither sort_index nor bookmarked_at falls to the bottom.
+        crate::db::write::store_tweet_value(
+            conn,
+            &tweet_result("12", "undated-import"),
+            SOURCE_IMPORT,
+            7000,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let listed: Vec<String> = list_bookmarks(conn, 20, 0)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.tweet.id)
+            .collect();
+        assert_eq!(listed, vec!["11", "10", "1", "2", "12"]);
+
+        // Once post 10 gets a real sort_index from a bookmarks backfill (850, between 900 and 800),
+        // it sorts strictly by sort_index alongside other backfilled bookmarks.
+        crate::db::write::mark_bookmarked(conn, "10", Some("850"), Some(5000), 8000).unwrap();
+        let after_backfill: Vec<String> = list_bookmarks(conn, 20, 0)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.tweet.id)
+            .collect();
+        assert_eq!(after_backfill, vec!["11", "1", "10", "2", "12"]);
     }
 }

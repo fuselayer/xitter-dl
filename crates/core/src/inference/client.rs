@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
-use super::{build_body_with, parse_answer, Outcome, Plan, ProviderConfig};
+use super::{build_body_with, decisions, parse_answer, Outcome, Plan, ProviderConfig};
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -158,13 +158,18 @@ impl Client {
             (Some((format, data)), Plan::Image { .. }) => Some((*format, data.as_str())),
             _ => None,
         };
-        let body = build_body_with(&self.config.model, plan, criteria, asset, unsorted_label);
+        let body = if self.config.is_decisions() {
+            decisions::body(&self.config.model, plan, criteria, asset, unsorted_label)
+        } else {
+            build_body_with(&self.config.model, plan, criteria, asset, unsorted_label)
+        };
         let payload = serde_json::to_string(&body)?;
 
         let mut attempt = 0;
         loop {
             attempt += 1;
             match self.post(&payload, asset.is_some()) {
+                Ok(value) if self.config.is_decisions() => return decisions::parse(&value, criteria),
                 Ok(value) => return parse_answer(&value, criteria),
                 Err(Failure::Retry { message, wait }) => {
                     if attempt >= MAX_ATTEMPTS {
@@ -207,16 +212,20 @@ impl Client {
     /// Uses `noul` — the question type with the plainest answer — so a failure
     /// here is about access, not about parsing a distribution.
     pub fn test(&self) -> Result<TestResult> {
-        let body = serde_json::json!({
-            "model": self.config.model,
-            "state": "This is a test message.",
-            "questions": {
-                "test": {
-                    "type": "noul",
-                    "instructions": "Is this a test message?"
+        let body = if self.config.is_decisions() {
+            decisions::probe(&self.config.model)
+        } else {
+            serde_json::json!({
+                "model": self.config.model,
+                "state": "This is a test message.",
+                "questions": {
+                    "test": {
+                        "type": "noul",
+                        "instructions": "Is this a test message?"
+                    }
                 }
-            }
-        });
+            })
+        };
         let payload = serde_json::to_string(&body)?;
         let started = Instant::now();
         let mut attempt = 0;
@@ -244,11 +253,11 @@ impl Client {
                 Err(Failure::Fatal(message)) => return Err(Error::ProviderFatal(message)),
             }
         };
-        let yes = value
-            .get("answers")
-            .and_then(|a| a.get("test"))
-            .and_then(|a| a.get("noul"))
-            .and_then(|v| v.as_f64());
+        let yes = if self.config.is_decisions() {
+            Some(decisions::probe_probability(&value)?)
+        } else {
+            value["answers"]["test"]["noul"].as_f64()
+        };
         let model = value
             .get("model")
             .and_then(|m| m.as_str())
@@ -268,7 +277,7 @@ impl Client {
             .set("Authorization", &format!("Bearer {}", self.key))
             .set("Content-Type", "application/json")
             .set("Accept", "application/json");
-        if has_image {
+        if has_image && !self.config.is_decisions() {
             // Without this header the endpoint refuses assets outright; it is
             // the provider's explicit opt-in for image input.
             request = request.set("TypeSafe-Danger-Zone-Images", "true");
@@ -285,6 +294,12 @@ impl Client {
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .map(Duration::from_secs);
                 let text = response.into_string().unwrap_or_default();
+                if code == 429 && self.config.is_decisions() {
+                    let error = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+                    if matches!(error["error"]["code"].as_str(), Some("credit_balance_exhausted" | "insufficient_quota")) {
+                        return Err(Failure::Fatal("OpenAI API credits or quota exhausted. Check billing for the organization that owns this key.".into()));
+                    }
+                }
                 let message = describe_status(code, &text, &self.config.base_url);
                 return Err(if code == 429 {
                     Failure::RateLimited { message, wait: retry_after }

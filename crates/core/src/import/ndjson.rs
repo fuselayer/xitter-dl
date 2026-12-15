@@ -258,6 +258,7 @@ fn import_lines(conn: &Connection, text: &str, now: i64) -> Result<ImportSummary
                     Ok(Some((id, is_new))) => {
                         summary.stats.seen += 1;
                         if is_new {
+                            summary.stats.bookmarks_saved += 1;
                             summary.stats.new += 1;
                         } else {
                             summary.stats.updated += 1;
@@ -513,6 +514,27 @@ mod tests {
         let s = import_str(l.conn(), &line, 2000).unwrap();
         assert_eq!(s.stats.new, 1);
         assert_eq!(l.count_bookmarks().unwrap(), 1);
+    }
+
+    #[test]
+    fn reports_only_new_bookmarks_in_mixed_capture_batches() {
+        let l = crate::db::Library::open_in_memory().unwrap();
+        let conn = l.conn();
+        let page = |op, id| page_line(
+            op, 1000,
+            &json!({ "data": { "tweetResult": { "result": tweet(id, "page tweet") } } }),
+        ).unwrap();
+        let batch = [
+            page("Bookmarks", "1"),
+            page("TweetDetail", "2"),
+            bookmark_line(&tweet("3", "live"), 1000).unwrap(),
+            bookmark_line(&tweet("3", "updated"), 1001).unwrap(),
+        ].join("\n");
+        let first = import_str(conn, &batch, 2000).unwrap().stats;
+        assert_eq!((first.bookmarks_imported, first.bookmarks_saved), (1, 1));
+        assert_eq!(first.new, 3);
+        let repeated = import_str(conn, &batch, 3000).unwrap().stats;
+        assert_eq!((repeated.bookmarks_imported, repeated.bookmarks_saved), (0, 0));
     }
 
     #[test]

@@ -48,6 +48,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 function makeWorld({ fetchImpl, xhrImpl, media, captureReply, pathname = '/i/bookmarks' } = {}) {
   const values = new Map();
   const requests = [];
+  const intervals = [];
 
   const win = {
     crypto: {
@@ -102,7 +103,7 @@ function makeWorld({ fetchImpl, xhrImpl, media, captureReply, pathname = '/i/boo
               return;
             }
             opts.onload({
-              status: 200,
+              status: answer.status ?? 200,
               response: answer.bytes ? Uint8Array.from(answer.bytes).buffer : answer,
               responseHeaders: 'content-type: ' + (answer.mime || 'image/jpeg'),
             });
@@ -134,7 +135,7 @@ function makeWorld({ fetchImpl, xhrImpl, media, captureReply, pathname = '/i/boo
     console: { info() {}, warn() {}, log() {}, error() {} },
     setTimeout,
     clearTimeout,
-    setInterval: () => 0,
+    setInterval: (fn, ms) => intervals.push({ fn, ms }),
     clearInterval: () => {},
     URL,
     // A browser has these; a bare VM context does not, and the thumbnail
@@ -144,7 +145,7 @@ function makeWorld({ fetchImpl, xhrImpl, media, captureReply, pathname = '/i/boo
   });
 
   vm.runInContext(SCRIPT, ctx);
-  return { win, values, requests, ctx };
+  return { win, values, requests, ctx, intervals };
 }
 
 /** A stand-in for a fetch Response that records whether it was cloned. */
@@ -545,18 +546,21 @@ test('runs the preview pass on a page whose bytes are already captured', async (
   // that still need previews. With the URL memory gone (a fresh browser), the
   // pass must run anyway.
   const world = mediaWorld();
+  world.values.set('secret', 'fixture');
   world.win.fetch(BOOKMARKS_URL('AAA111'));
-  await wait(900);
+  await wait(1500);
+  assert.equal(queued(world.values).length, 0, 'initial handoff completed');
+  assert.ok(world.values.has('mediaSeen'));
 
   world.values.delete('mediaSeen');
   world.win.fetch(BOOKMARKS_URL('AAA111'));
   await wait(900);
 
   const lines = queued(world.values);
-  assert.equal(lines.filter((l) => l.kind === 'page').length, 1, 'the page is a repeat');
+  assert.equal(lines.filter((l) => l.kind === 'page').length, 0, 'the page is a repeat');
   assert.equal(
     lines.filter((l) => l.kind === 'media').length,
-    4,
+    2,
     'but both previews were offered again'
   );
 });
@@ -587,7 +591,7 @@ test('header @version matches CFG.scriptVersion', () => {
 test('capture handles bundledScriptVersion notice without disrupting delivery', async () => {
   const world = makeWorld({
     fetchImpl: async () => fakeResponse(PAGE),
-    captureReply: { ok: true, seen: 1, new: 1, updated: 0, bundledScriptVersion: '0.5.0' },
+    captureReply: { ok: true, seen: 1, new: 1, updated: 0, bundledScriptVersion: '0.6.0' },
   });
   world.values.set('secret', 's'.repeat(64));
 
@@ -931,11 +935,12 @@ test('install probe page acknowledges installed version without hooking or build
   };
 
   // Unpaired probe: posts /install/abc123/ack only, no /v1/status, no hooks/DOM.
+  const headerVersion = SCRIPT.match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
   const unpaired = await runProbe(false);
   const ack1 = unpaired.reqs.find((r) => r.url === 'http://127.0.0.1:8737/install/abc123/ack');
   assert.ok(ack1, 'should POST /install/<token>/ack on probe page');
   assert.equal(ack1.method, 'POST');
-  assert.deepEqual(JSON.parse(ack1.data), { version: '0.4.11' });
+  assert.deepEqual(JSON.parse(ack1.data), { version: headerVersion });
   assert.ok(!unpaired.reqs.some((r) => r.url.includes('/v1/status')));
   assert.equal(unpaired.win.fetch, unpaired.origFetch);
   assert.equal(unpaired.win.XMLHttpRequest.prototype.open, unpaired.origOpen);
@@ -947,5 +952,498 @@ test('install probe page acknowledges installed version without hooking or build
   const status2 = paired.reqs.find((r) => r.url === 'http://127.0.0.1:8737/v1/status');
   assert.ok(ack2);
   assert.ok(status2, 'paired probe should also ping /v1/status');
-  assert.equal(status2.headers['X-Xdl-Version'], '0.4.11');
+  assert.equal(status2.headers['X-Xdl-Version'], headerVersion);
+});
+
+// ── live bookmark saving outside /i/bookmarks ────────────────────────────────
+
+function tweetNode(id, text, extra = {}) {
+  return {
+    __typename: 'Tweet',
+    rest_id: id,
+    core: {
+      user_results: {
+        result: {
+          rest_id: `u${id}`,
+          core: { name: `Author ${id}`, screen_name: `author${id}` },
+          ...(extra.avatar ? { avatar: { image_url: extra.avatar } } : {}),
+        },
+      },
+    },
+    legacy: {
+      id_str: id,
+      full_text: text,
+      entities: { urls: [] },
+      ...(extra.photo
+        ? { extended_entities: { media: [{ type: 'photo', media_url_https: extra.photo }] } }
+        : {}),
+      ...(extra.retweeted ? { retweeted_status_result: { result: extra.retweeted } } : {}),
+    },
+    ...(extra.quoted ? { quoted_status_result: { result: extra.quoted } } : {}),
+    ...(extra.noteText
+      ? {
+          note_tweet: {
+            note_tweet_results: { result: { text: extra.noteText, entity_set: { urls: [] } } },
+          },
+        }
+      : {}),
+    ...(extra.article ? { article: extra.article } : {}),
+  };
+}
+
+function timelineEnvelope(tweets) {
+  return JSON.stringify({
+    data: {
+      home: {
+        home_timeline_urt: {
+          instructions: [
+            {
+              type: 'TimelineAddEntries',
+              entries: tweets.map((t, i) => ({
+                entryId: `tweet-${i}`,
+                sortIndex: String(1000 - i),
+                content: {
+                  entryType: 'TimelineTimelineItem',
+                  itemContent: { tweet_results: { result: t } },
+                },
+              })),
+            },
+          ],
+        },
+      },
+    },
+  });
+}
+
+test('a bookmarked status recovers only the focal tweet and both photos before the page timer', async () => {
+  const id = '2123456789012345678';
+  const second = 'https://pbs.twimg.com/media/second?format=jpg&name=large';
+  const tweet = tweetNode(id, 'Preview', { photo: PHOTO, noteText: 'A longer post' });
+  tweet.legacy.bookmarked = true;
+  tweet.legacy.extended_entities.media.push({ type: 'photo', media_url_https: second });
+  const reply = tweetNode('91', 'Unrelated reply', { photo: POSTER });
+  reply.legacy.bookmarked = true;
+  const world = makeWorld({
+    pathname: '/author/status/' + id,
+    fetchImpl: async () => fakeResponse(timelineEnvelope([
+      { __typename: 'TweetWithVisibilityResults', tweet }, reply,
+    ])),
+    media: {
+      [PHOTO + '?name=small']: { bytes: [255, 216, 255, 1] },
+      ['https://pbs.twimg.com/media/second?format=jpg&name=small']: { bytes: [255, 216, 255, 2] },
+    },
+  });
+  world.values.set('secret', 'fixture');
+  world.values.set('mediaSeen', JSON.stringify([PHOTO + '?name=small']));
+  const detail = 'https://x.com/i/api/graphql/fixture/TweetDetail';
+  await world.win.fetch(detail);
+  await wait(300);
+  const records = world.requests.filter(r => r.url.endsWith('/v1/capture'))
+    .flatMap(r => r.data.trim().split('\n').map(line => JSON.parse(line)));
+  const saved = records.filter(r => r.kind === 'bookmark');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].raw_tweet.tweet.rest_id, id);
+  assert.equal(saved[0].bookmarked_at, null, 'no click time on an already-saved post');
+  assert.deepEqual(records.filter(r => r.kind === 'media').map(r => r.url).sort(), [PHOTO, second].sort());
+  assert.equal(thumbsRequested(world).length, 2);
+  await world.win.fetch(detail);
+  await settle();
+  assert.equal(thumbsRequested(world).length, 2, 'acknowledged photos stay deduplicated');
+  assert.equal(queued(world.values).length, 0);
+});
+
+test('a short saved status can confirm a complete post from a profile without losing its photos', async () => {
+  const rich = tweetNode('812', 'Preview', { photo: PHOTO, noteText: 'Full text' });
+  rich.legacy.bookmarked = false;
+  const detail = tweetNode('812', 'Preview');
+  detail.legacy.bookmarked = true;
+  const profile = { __typename: 'User', timeline_v2: JSON.parse(timelineEnvelope([rich])) };
+  const world = makeWorld({
+    pathname: '/author',
+    fetchImpl: async url => fakeResponse(url.includes('UserTweets')
+      ? JSON.stringify({ data: { user: { result: profile } } })
+      : timelineEnvelope([detail])),
+    media: { [PHOTO + '?name=small']: { bytes: [255, 216, 255, 1] } },
+  });
+  await world.win.fetch('https://x.com/i/api/graphql/fixture/UserTweets');
+  await settle();
+  assert.equal(queued(world.values).length, 0);
+  world.win.location.pathname = '/author/status/812';
+  await world.win.fetch('https://x.com/i/api/graphql/fixture/TweetDetail');
+  await wait(80);
+  const records = queued(world.values);
+  assert.deepEqual(records.map(r => r.kind), ['bookmark', 'media']);
+  assert.equal(records[0].raw_tweet.note_tweet.note_tweet_results.result.text, 'Full text');
+  assert.equal(records[1].url, PHOTO);
+});
+
+test('a temporary preview failure retries once and a rejected handoff can recover on revisit', async () => {
+  const detail = 'https://x.com/i/api/graphql/fixture/TweetDetail';
+  const tweet = tweetNode('821', 'Saved', { photo: PHOTO });
+  tweet.legacy.bookmarked = true;
+  const answer = { status: 503, bytes: [255, 216, 255, 1] };
+  const captureReply = { ok: true, problems: ['record rejected'] };
+  const world = makeWorld({
+    pathname: '/author/status/821',
+    fetchImpl: async () => fakeResponse(timelineEnvelope([tweet])),
+    media: { [PHOTO + '?name=small']: answer },
+    captureReply,
+  });
+  world.values.set('secret', 'fixture');
+  await world.win.fetch(detail);
+  await wait(100);
+  assert.equal(thumbsRequested(world).length, 1);
+  answer.status = 200;
+  await wait(950);
+  assert.equal(thumbsRequested(world).length, 2);
+  assert.equal(queued(world.values).length, 0);
+  captureReply.problems = [];
+  await world.win.fetch(detail);
+  await wait(200);
+  assert.equal(thumbsRequested(world).length, 3);
+  await world.win.fetch(detail);
+  await settle();
+  assert.equal(thumbsRequested(world).length, 3, 'desktop acknowledged the second handoff');
+});
+
+test('an unacknowledged batch stays queued until the bridge confirms delivery', async () => {
+  const tweet = tweetNode('823', 'Saved');
+  tweet.legacy.bookmarked = true;
+  const captureReply = { ok: false };
+  const world = makeWorld({
+    pathname: '/author/status/823',
+    fetchImpl: async () => fakeResponse(timelineEnvelope([tweet])),
+    captureReply,
+  });
+  world.values.set('secret', 'fixture');
+  await world.win.fetch('https://x.com/i/api/graphql/fixture/TweetDetail');
+  await wait(100);
+  assert.equal(queued(world.values).length, 1);
+  captureReply.ok = true;
+  world.intervals.find(timer => timer.ms === 20000).fn();
+  await wait(100);
+  assert.equal(queued(world.values).length, 0);
+});
+
+test('a prefetched saved tweet becomes eligible only when its status is opened', async () => {
+  const tweet = tweetNode('1234', 'Prefetched');
+  tweet.legacy.bookmarked = true;
+  const world = makeWorld({
+    pathname: '/home',
+    fetchImpl: async () => fakeResponse(timelineEnvelope([tweet])),
+  });
+  await world.win.fetch('https://x.com/i/api/graphql/fixture/HomeTimeline');
+  await settle();
+  assert.equal(queued(world.values).length, 0);
+  world.win.location.pathname = '/i/web/status/1234/photo/1';
+  world.intervals.find(timer => timer.ms === 500).fn();
+  assert.equal(queued(world.values)[0].raw_tweet.rest_id, '1234');
+});
+
+test('a partial result cannot consume a save signal or replace a complete tweet', async () => {
+  const world = makeWorld({
+    pathname: '/author/status/5678',
+    fetchImpl: async url => {
+      if (url.includes('CreateBookmark')) return fakeResponse('{"data":{"tweet_bookmark_put":"Done"}}');
+      if (url.includes('stub')) return fakeResponse(timelineEnvelope([{ __typename: 'Tweet', rest_id: '5678' }]));
+      return fakeResponse(timelineEnvelope([tweetNode('5678', 'Full text')]));
+    },
+  });
+  await world.win.fetch('https://x.com/i/api/graphql/fixture/CreateBookmark', {
+    body: JSON.stringify({ variables: { tweet_id: '5678' } }),
+  });
+  await world.win.fetch('https://x.com/i/api/graphql/stub/TweetDetail');
+  await settle();
+  assert.equal(queued(world.values).length, 0);
+  await world.win.fetch('https://x.com/i/api/graphql/full/TweetDetail');
+  await settle();
+  const saved = queued(world.values);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].raw_tweet.legacy.full_text, 'Full text');
+  assert.ok(saved[0].bookmarked_at > 0);
+});
+
+test('main timeline (/home) stays quiet while scrolling, then saves bookmarked tweet + media via CreateBookmark fetch', async () => {
+  const savedPhoto = 'https://pbs.twimg.com/media/saved101.jpg';
+  const savedAva = 'https://pbs.twimg.com/profile_images/101/a.jpg';
+  const noisePhoto = 'https://pbs.twimg.com/media/noise102.jpg';
+  const noiseAva = 'https://pbs.twimg.com/profile_images/102/b.jpg';
+  const fakeImg = { bytes: [0xff, 0xd8, 0xff, 0xe0], mime: 'image/jpeg' };
+
+  const homeBody = timelineEnvelope([
+    tweetNode('101', 'Save this post', { photo: savedPhoto, avatar: savedAva }),
+    tweetNode('102', 'Do not save this timeline noise', { photo: noisePhoto, avatar: noiseAva }),
+  ]);
+
+  const world = makeWorld({
+    pathname: '/home',
+    fetchImpl: async (url) => {
+      if (url.includes('CreateBookmark')) {
+        return fakeResponse(JSON.stringify({ data: { tweet_bookmark_put: 'Done' } }));
+      }
+      return fakeResponse(homeBody);
+    },
+    media: {
+      [`${savedPhoto}?name=small`]: fakeImg,
+      [savedAva]: fakeImg,
+      [`${noisePhoto}?name=small`]: fakeImg,
+      [noiseAva]: fakeImg,
+    },
+  });
+  world.values.set('secret', 's'.repeat(64));
+
+  await world.win.fetch('https://x.com/i/api/graphql/H1/HomeTimeline?variables=%7B%7D');
+  await wait(120);
+  assert.equal(queued(world.values).length, 0, 'scrolling /home must queue nothing');
+  assert.equal(thumbsRequested(world).length, 0, 'scrolling /home must fetch zero thumbnails');
+
+  await world.win.fetch('https://x.com/i/api/graphql/BM1/CreateBookmark', {
+    method: 'POST',
+    body: JSON.stringify({ variables: { tweet_id: '101' }, queryId: 'BM1' }),
+  });
+  await wait(1600);
+
+  const capture = world.requests.find((r) => r.url.includes('/v1/capture'));
+  assert.ok(capture, 'live bookmark should flush to /v1/capture');
+  const sent = capture.data
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  const bm = sent.find((l) => l.kind === 'bookmark');
+  assert.ok(bm, 'must send a kind=bookmark record');
+  assert.equal(bm.raw_tweet.rest_id, '101');
+  assert.equal(typeof bm.bookmarked_at, 'number');
+  assert.equal(bm.op, 'CreateBookmark');
+
+  const mediaUrls = thumbsRequested(world).map((r) => r.url);
+  assert.ok(mediaUrls.includes(`${savedPhoto}?name=small`));
+  assert.ok(mediaUrls.includes(savedAva));
+  assert.ok(!mediaUrls.includes(`${noisePhoto}?name=small`), 'must not fetch unbookmarked timeline media');
+  assert.ok(!mediaUrls.includes(noiseAva), 'must not fetch unbookmarked timeline avatar');
+});
+
+test('main timeline (/home) supports bookmarking inner retweeted and quoted tweets', async () => {
+  const innerRt = tweetNode('201', 'Inner original tweet');
+  const outerRt = tweetNode('200', 'RT @author201: Inner original tweet', { retweeted: innerRt });
+  const quoted = tweetNode('301', 'Quoted wisdom');
+  const quoter = tweetNode('300', 'Look at this', { quoted });
+
+  const world = makeWorld({
+    pathname: '/home',
+    fetchImpl: async (url) =>
+      url.includes('CreateBookmark')
+        ? fakeResponse(JSON.stringify({ data: { tweet_bookmark_put: 'Done' } }))
+        : fakeResponse(timelineEnvelope([outerRt, quoter])),
+  });
+
+  await world.win.fetch('https://x.com/i/api/graphql/H1/HomeLatestTimeline?variables=%7B%7D');
+  await world.win.fetch('https://x.com/i/api/graphql/BM1/CreateBookmark', {
+    method: 'POST',
+    body: JSON.stringify({ variables: { tweet_id: '201' } }),
+  });
+  await world.win.fetch('https://x.com/i/api/graphql/BM1/CreateBookmark', {
+    method: 'POST',
+    body: JSON.stringify({ variables: { tweet_id: '301' } }),
+  });
+  await wait(80);
+
+  const bms = queued(world.values).filter((l) => l.kind === 'bookmark');
+  assert.deepEqual(
+    bms.map((b) => b.raw_tweet.rest_id),
+    ['201', '301']
+  );
+});
+
+test('tweet status page captures live CreateBookmark via XMLHttpRequest for focal post and replies', async () => {
+  const xhrInstances = [];
+  const detailBody = JSON.stringify({
+    data: {
+      threaded_conversation_with_injections_v2: {
+        instructions: [
+          {
+            type: 'TimelineAddEntries',
+            entries: [
+              {
+                entryId: 'tweet-400',
+                content: {
+                  entryType: 'TimelineTimelineItem',
+                  itemContent: { tweet_results: { result: tweetNode('400', 'Focal tweet') } },
+                },
+              },
+              {
+                entryId: 'conv-1',
+                content: {
+                  entryType: 'TimelineTimelineModule',
+                  items: [
+                    {
+                      item: {
+                        itemContent: { tweet_results: { result: tweetNode('401', 'Reply tweet') } },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const values = new Map();
+  const win = {
+    crypto: { getRandomValues: (a) => a },
+    document: { documentElement: {}, body: {}, addEventListener() {}, createElement() { throw new Error('no dom'); } },
+    location: { pathname: '/someone/status/400' },
+    fetch: async () => fakeResponse(detailBody),
+    XMLHttpRequest: function () {
+      this.status = 200;
+      this.responseType = 'text';
+      this.responseText = JSON.stringify({ data: { tweet_bookmark_put: 'Done' } });
+      this._listeners = {};
+      this.addEventListener = (type, fn) => {
+        (this._listeners[type] || (this._listeners[type] = [])).push(fn);
+      };
+      xhrInstances.push(this);
+    },
+  };
+  win.XMLHttpRequest.prototype = {
+    open() {},
+    send() {
+      const self = this;
+      setTimeout(() => {
+        for (const fn of self._listeners.load || []) fn();
+      }, 0);
+    },
+  };
+
+  const ctx = vm.createContext({
+    unsafeWindow: win,
+    location: win.location,
+    document: win.document,
+    GM_getValue: (k, d) => (values.has(k) ? values.get(k) : d),
+    GM_setValue: (k, v) => void values.set(k, v),
+    GM_xmlhttpRequest() {},
+    console: { info() {}, warn() {}, log() {}, error() {} },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    URL,
+    btoa,
+    atob,
+  });
+  vm.runInContext(SCRIPT, ctx);
+
+  await win.fetch('https://x.com/i/api/graphql/TD1/TweetDetail?variables=%7B%7D');
+  await wait(40);
+  assert.equal(queued(values).length, 0, 'ordinary TweetDetail must not queue anything on its own');
+
+  const xhr = new win.XMLHttpRequest();
+  xhr.open('POST', 'https://x.com/i/api/graphql/BM1/CreateBookmark');
+  xhr.send(JSON.stringify({ variables: { tweet_id: '401' } }));
+  await wait(40);
+
+  const bms = queued(values).filter((l) => l.kind === 'bookmark');
+  assert.equal(bms.length, 1);
+  assert.equal(bms[0].raw_tweet.rest_id, '401');
+  assert.equal(bms[0].via, 'xhr');
+});
+
+test('full X Article detail followed by CreateBookmark preserves full body over preview copy', async () => {
+  const previewTweet = tweetNode('550', 'https://t.co/art550', {
+    article: {
+      article_results: {
+        result: { rest_id: '9550', title: 'Essay', preview_text: 'Preview only' },
+      },
+    },
+  });
+  const fullTweet = tweetNode('550', 'https://t.co/art550', {
+    article: {
+      article_results: {
+        result: {
+          rest_id: '9550',
+          title: 'Essay',
+          preview_text: 'Preview only',
+          plain_text: 'Full body text',
+          content_state: { blocks: [{ key: 'a', type: 'unstyled', text: 'Full body text' }], entityMap: [] },
+        },
+      },
+    },
+  });
+
+  const world = makeWorld({
+    pathname: '/someone/status/550',
+    fetchImpl: async (url) => {
+      if (url.includes('TweetDetail')) {
+        return fakeResponse(JSON.stringify({ data: { tweetResult: { result: fullTweet } } }));
+      }
+      if (url.includes('HomeTimeline')) {
+        return fakeResponse(timelineEnvelope([previewTweet]));
+      }
+      return fakeResponse(JSON.stringify({ data: { tweet_bookmark_put: 'Done' } }));
+    },
+  });
+
+  await world.win.fetch('https://x.com/i/api/graphql/TD1/TweetDetail?variables=%7B%7D');
+  // A later preview-only copy in HomeTimeline must not overwrite the richer full article.
+  await world.win.fetch('https://x.com/i/api/graphql/H1/HomeTimeline?variables=%7B%7D');
+  await world.win.fetch('https://x.com/i/api/graphql/BM1/CreateBookmark', {
+    method: 'POST',
+    body: JSON.stringify({ variables: { tweet_id: '550' } }),
+  });
+  await wait(80);
+
+  const bm = queued(world.values).find((l) => l.kind === 'bookmark');
+  assert.ok(bm);
+  assert.equal(bm.raw_tweet.article.article_results.result.plain_text, 'Full body text');
+});
+
+test('pending CreateBookmark signal resolves when matching tweet response arrives shortly after, and failed mutations are ignored', async () => {
+  const world = makeWorld({
+    pathname: '/someone/status/660',
+    fetchImpl: async (url) => {
+      if (url.includes('FailBookmark')) {
+        return fakeResponse('{}', { ok: false });
+      }
+      if (url.includes('ErrorBookmark')) {
+        return fakeResponse(JSON.stringify({ errors: [{ message: 'rate limit' }] }));
+      }
+      if (url.includes('CreateBookmark')) {
+        return fakeResponse(JSON.stringify({ data: { tweet_bookmark_put: 'Done' } }));
+      }
+      return fakeResponse(JSON.stringify({ data: { tweetResult: { result: tweetNode('660', 'Arrived second') } } }));
+    },
+  });
+
+  // Failed HTTP / GraphQL error mutations do not save anything.
+  await world.win.fetch('https://x.com/i/api/graphql/BM1/FailBookmark');
+  await world.win.fetch('https://x.com/i/api/graphql/BM1/CreateBookmark', {
+    method: 'POST',
+    body: JSON.stringify({ variables: { tweet_id: '660' } }),
+  });
+  await wait(40);
+  assert.equal(queued(world.values).length, 0, 'pending signal waits for ambient tweet');
+
+  await world.win.fetch('https://x.com/i/api/graphql/TD1/TweetDetail?variables=%7B%7D');
+  await wait(60);
+  const bms = queued(world.values).filter((l) => l.kind === 'bookmark');
+  assert.equal(bms.length, 1);
+  assert.equal(bms[0].raw_tweet.rest_id, '660');
+
+  // GraphQL error payload on CreateBookmark is ignored.
+  const worldErr = makeWorld({
+    pathname: '/home',
+    fetchImpl: async (url) =>
+      url.includes('CreateBookmark')
+        ? fakeResponse(JSON.stringify({ errors: [{ message: 'Something went wrong' }] }))
+        : fakeResponse(timelineEnvelope([tweetNode('661', 'Should not save')])),
+  });
+  await worldErr.win.fetch('https://x.com/i/api/graphql/H1/HomeTimeline?variables=%7B%7D');
+  await worldErr.win.fetch('https://x.com/i/api/graphql/BM1/CreateBookmark', {
+    method: 'POST',
+    body: JSON.stringify({ variables: { tweet_id: '661' } }),
+  });
+  await wait(60);
+  assert.equal(queued(worldErr.values).length, 0, 'GraphQL error CreateBookmark must queue nothing');
 });

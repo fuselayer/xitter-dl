@@ -29,6 +29,7 @@
     endPostDrag,
     movePostDrag,
     pulseDropCategory,
+    updateDragModifier,
   } from './lib/postDrag.svelte';
   import {
     applyTheme,
@@ -67,7 +68,6 @@
   let activeLabel = $state<string | null>(null);
   let sortOrder = $state<SortOrder>('bookmarkOrder');
   let searchSort = $state<SearchSort>('relevance');
-  let exactMatch = $state(false);
   let searchAllFolders = $state(false);
   let toast = $state<{ text: string; undo?: () => Promise<void> } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -98,6 +98,11 @@
    * inert here, and a click on a link or a button must keep doing its own job.
    */
   let tagging = $state<PostView | null>(null);
+  let removeDialog: HTMLDialogElement;
+  let removeTarget = $state<PostView | null>(null);
+  let removeBusy = $state(false);
+  let removeError = $state('');
+  let bookmarkRevision = $state(0);
   let readingArticle = $state<{ post: PostView; target: TweetModel; isQuoted: boolean } | null>(
     null,
   );
@@ -110,10 +115,8 @@
   const list = $derived(hits ? hits.map((h) => h.post) : posts);
   const snippetFor = $derived((id: string) => hits?.find((h) => h.post.id === id)?.snippet ?? null);
   const dragActive = $derived(activePostDrag());
-  const isExactActive = $derived(
-    exactMatch ||
-      (query.trim().length >= 3 && query.trim().startsWith('"') && query.trim().endsWith('"')),
-  );
+  const quotePair = $derived(query.trim().match(/^(?:"([^"]+)"|“([^“”]+)”)$/s));
+  const quotedPhrase = $derived((quotePair?.[1] ?? quotePair?.[2])?.trim() || null);
 
   // ── theme ────────────────────────────────────────────────────────────────
   $effect(() => {
@@ -283,8 +286,39 @@
     }
   }
 
-  async function handlePostDrop() {
-    const dropped = endPostDrag();
+  function askRemoveBookmark(post: PostView) {
+    removeTarget = post;
+    removeError = '';
+    removeDialog.showModal();
+  }
+
+  async function confirmRemoveBookmark() {
+    if (!removeTarget || removeBusy) return;
+    const id = removeTarget.id;
+    removeBusy = true;
+    removeError = '';
+    try {
+      await api.removeBookmark(id);
+      removeDialog.close();
+      posts = posts.filter((p) => p.id !== id);
+      if (hits) hits = hits.filter((h) => h.post.id !== id);
+      for (const snap of folderCache.values()) {
+        snap.posts = snap.posts.filter((p) => p.id !== id);
+      }
+      bookmarkRevision += 1;
+      categoriesRevision += 1;
+      inferenceRevision += 1;
+      void refresh();
+      showToast('Bookmark removed from this device');
+    } catch (e) {
+      removeError = `Couldn’t remove this bookmark. ${e}`;
+    } finally {
+      removeBusy = false;
+    }
+  }
+
+  async function handlePostDrop(event: PointerEvent) {
+    const dropped = endPostDrag(event);
     if (!dropped) return;
     const { post, categoryId, categoryLabel, shiftKey } = dropped;
     const wasAlready =
@@ -295,13 +329,13 @@
         ? activeCategory
         : null;
 
-    setTimeout(() => pulseDropCategory(categoryId), 140);
     try {
       let view = await api.filePost(post.id, categoryId);
       if (moveFrom) {
         view = await api.unfilePostFrom(post.id, moveFrom);
       }
       spliceUpdatedPost(view);
+      pulseDropCategory(categoryId);
       if (activeCategory === UNFILED_FILTER || moveFrom) {
         void refresh();
       }
@@ -469,7 +503,14 @@
         // merged, not patched — so those still take a full read. Everything
         // else re-reads by id: that is what stops a scroll filing twenty pages
         // from re-parsing five hundred posts every couple of seconds.
-        if (event.new > 0) void refresh();
+        if (event.new > 0) {
+          folderCache.delete(cacheKey(null));
+          folderCache.delete(cacheKey(UNFILED_FILTER));
+          bookmarkRevision += 1;
+          categoriesRevision += 1;
+          inferenceRevision += 1;
+          void refresh();
+        }
         else if (event.changed.length) queuePatch(event.changed);
         // Changed ids are dropped past the cap, and media can arrive without
         // one; both cases mean "too much to describe", so reload.
@@ -493,11 +534,13 @@
   // by default (or across all bookmarks when toggled) and sorted by searchSort.
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSearchQuery = '';
+  let lastBookmarkRevision = 0;
   $effect(() => {
     const q = query.trim();
     const scope = searchAllFolders ? null : activeCategory;
     const sort = searchSort;
-    const exact = exactMatch;
+    const bookmarksChanged = bookmarkRevision !== lastBookmarkRevision;
+    lastBookmarkRevision = bookmarkRevision;
     const gen = ++searchGen;
     clearTimeout(searchTimer);
     if (!q) {
@@ -507,11 +550,11 @@
     }
     const onlyControlsChanged = q === lastSearchQuery;
     lastSearchQuery = q;
-    if (onlyControlsChanged && scroller) scroller.scrollTop = 0;
+    if (onlyControlsChanged && !bookmarksChanged && scroller) scroller.scrollTop = 0;
     searchTimer = setTimeout(
       async () => {
         try {
-          const res = await api.search(q, 200, scope, sort, exact);
+          const res = await api.search(q, 200, scope, sort);
           if (gen === searchGen) hits = res;
         } catch (e) {
           if (gen === searchGen) error = String(e);
@@ -555,12 +598,13 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    updateDragModifier(event);
     if (dragActive && event.key === 'Escape') {
       event.preventDefault();
       cancelPostDrag();
       return;
     }
-    if (showSettings || tagging || readingArticle || lightbox) return;
+    if (showSettings || tagging || readingArticle || lightbox || removeDialog?.open) return;
     if (event.key === 'Escape') {
       if (showImport) showImport = false;
       else if (query) query = '';
@@ -576,9 +620,11 @@
 
 <svelte:window
   onpointermove={movePostDrag}
-  onpointerup={() => void handlePostDrop()}
-  onpointercancel={cancelPostDrag}
+  onpointerup={handlePostDrop}
+  onpointercancel={(e) => cancelPostDrag(e.pointerId)}
+  onblur={() => cancelPostDrag()}
   onkeydown={onKeydown}
+  onkeyup={updateDragModifier}
 />
 
 <!--
@@ -596,7 +642,7 @@
     <aside class="rail">
       <div class="pin left-pin">
         <div class="brand">
-          <span class="mark">xdl</span>
+          <img src="/xitter-dl.svg" width="32" height="32" alt="" />
           <span class="wordmark">xitter-dl</span>
         </div>
 
@@ -666,7 +712,7 @@
             <h1>{query ? 'Search' : (activeLabel ?? 'Bookmarks')}</h1>
             <p class="meta">
               {#if query}
-                {list.length} {isExactActive ? 'exact ' : ''}result{list.length === 1 ? '' : 's'} for “{query}”{#if activeCategory && !searchAllFolders} in {activeLabel}{/if}
+                {list.length} {quotedPhrase !== null ? 'exact ' : ''}result{list.length === 1 ? '' : 's'} for “{quotedPhrase ?? query}”{#if activeCategory && !searchAllFolders} in {activeLabel}{/if}
               {:else if activeCategory}
                 {list.length}{!complete ? '+' : ''} in this folder
               {:else if libraryStats}
@@ -737,23 +783,15 @@
         <!-- 31px/36px at weight 800 is X's own empty-state headline scale. -->
         <div class="empty">
           {#if query}
-            <h2>No results for “{query}”</h2>
+            <h2>No results for “{quotedPhrase ?? query}”</h2>
             <p>
-              {#if isExactActive}
-                Exact match requires whole words or the exact phrase. Try turning off
-                exact match for broader fuzzy search.
+              {#if quotedPhrase !== null}
+                Remove the quotes to search more broadly.
               {:else}
                 Search covers the full text of every saved post, including long-form
                 notes. Try another word, or press Esc to go back to the list.
               {/if}
             </p>
-            {#if exactMatch}
-              <div class="empty-actions">
-                <button class="ghost" onclick={() => (exactMatch = false)}>
-                  Try broad search
-                </button>
-              </div>
-            {/if}
           {:else if activeCategory}
             <h2>Nothing filed here yet</h2>
             <p>
@@ -792,6 +830,7 @@
                 (readingArticle = { post: p, target, isQuoted })}
               onOpenMedia={(items, index) => (lightbox = { items, index })}
               onTag={(p) => (tagging = p)}
+              onRemoveBookmark={askRemoveBookmark}
               onRemoveTag={(p, cid) => void removeTag(p, cid)}
               onDragHandleDown={(e, p) => beginPostDrag(e, p)}
             />
@@ -829,18 +868,6 @@
             autocomplete="off"
             spellcheck="false"
           />
-          <button
-            type="button"
-            class="exact-toggle"
-            class:on={exactMatch}
-            aria-pressed={exactMatch}
-            title={exactMatch
-              ? 'Exact match on (click for broad search)'
-              : 'Toggle exact phrase / whole-word match (or wrap query in quotes)'}
-            onclick={() => (exactMatch = !exactMatch)}
-          >
-            “”
-          </button>
           {#if query}<button class="clear" onclick={() => (query = '')} title="Clear">×</button>{/if}
         </div>
 
@@ -918,14 +945,37 @@
             <span class="keyrow"><kbd>Drag</kbd> Tweet onto a folder (<kbd>Shift</kbd> to move)</span>
             <span class="keyrow"><kbd>Ctrl</kbd> + click Tag / file a post</span>
             <span class="keyrow"><kbd>/</kbd> Focus search</span>
+            <span class="keyrow">Use "double quotes" to find an exact phrase</span>
             <span class="keyrow"><kbd>Esc</kbd> Clear search, close panels</span>
           </div>
         </section>
 
-        <p class="colophon">Local-first. Nothing leaves this machine.</p>
+        <p class="colophon">Bookmarks are stored on this device.</p>
       </div>
     </aside>
   </div>
+
+  <dialog
+    class="remove-dialog"
+    bind:this={removeDialog}
+    aria-labelledby="remove-title"
+    aria-describedby="remove-description"
+    onclose={() => (removeTarget = null)}
+    oncancel={(event) => { if (removeBusy) event.preventDefault(); }}
+  >
+    <h2 id="remove-title">Remove this bookmark?</h2>
+    <p id="remove-description">
+      This removes {removeTarget?.author.handle ? `@${removeTarget.author.handle}’s post` : 'this post'}
+      from your bookmarks on this device. Its link stays in your local deletion archive.
+    </p>
+    {#if removeError}<p role="alert">{removeError}</p>{/if}
+    <div class="remove-actions">
+      <button class="ghost" disabled={removeBusy} onclick={() => removeDialog.close()}>Cancel</button>
+      <button class="primary" disabled={removeBusy} onclick={confirmRemoveBookmark}>
+        {removeBusy ? 'Removing…' : 'Remove bookmark'}
+      </button>
+    </div>
+  </dialog>
 
   {#if tagging}
     <TagModal
@@ -987,6 +1037,23 @@
 </div>
 
 <style>
+  .remove-dialog {
+    width: min(360px, calc(100% - 32px));
+    margin: auto;
+    padding: 24px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--bg);
+    color: var(--text-primary);
+  }
+
+  .remove-dialog::backdrop { background: var(--overlay); }
+  .remove-dialog h2 { margin: 0; font-size: 20px; line-height: 24px; }
+  .remove-dialog p { margin: 10px 0 0; color: var(--text-secondary); }
+  .remove-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
+  .remove-actions .primary { background: #bc1631; }
+  .remove-actions .primary:hover:not(:disabled) { background: #a31129; }
+
   .shell {
     height: 100vh;
     background: var(--bg);
@@ -1035,19 +1102,6 @@
     align-items: center;
     gap: 10px;
     padding: 4px 12px 12px;
-  }
-
-  .mark {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-    background: var(--accent);
-    color: #fff;
-    font-size: 13px;
-    font-weight: 800;
-    letter-spacing: 0.02em;
   }
 
   .wordmark {
@@ -1101,10 +1155,8 @@
   }
 
   .foot-label {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 13px;
+    font-weight: 500;
     color: var(--text-secondary);
   }
 
@@ -1252,33 +1304,6 @@
 
   .scope-toggle:hover {
     text-decoration: underline;
-  }
-
-  .exact-toggle {
-    flex-shrink: 0;
-    padding: 3px 8px;
-    border-radius: 9999px;
-    border: 1px solid var(--border);
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 800;
-    line-height: 1.1;
-    letter-spacing: -0.04em;
-    transition:
-      border-color 140ms ease,
-      color 140ms ease,
-      background 140ms ease;
-  }
-
-  .exact-toggle:hover {
-    color: var(--text-primary);
-    background: var(--bg-active);
-  }
-
-  .exact-toggle.on {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
-    color: var(--accent);
   }
 
   .toast {

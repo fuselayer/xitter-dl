@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.4.11
+// @version      0.5.5
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -25,9 +25,10 @@
  * ================================================
  *
  * It wraps `fetch` and `XMLHttpRequest` before X's own bundle loads, and reads
- * the responses the page was *already* going to receive. It originates no
- * requests to X's API. Not one. Your scrolling triggers the pagination fetches
- * it always would have; this script reads the answers on the way past.
+ * the responses the page was *already* going to receive plus `CreateBookmark`
+ * mutation variables when you click Bookmark. It originates no requests to X's
+ * API. Not one. Your scrolling and bookmarking trigger the requests they always
+ * would have; this script reads them on the way past.
  *
  * The single exception is thumbnails: it fetches `?name=small` for the media in
  * a captured page, because the desktop app links no HTTP client at all and the
@@ -65,7 +66,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.4.11',
+    scriptVersion: '0.5.5',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -76,6 +77,14 @@
     // X Article body (`content_state.blocks` or `plain_text`) OR tweets
     // referenced as embeds inside an article captured in this session.
     articleOpPattern: /^(TweetDetail|TweetResultByRestId|TweetResultsByRestIds|.*Article.*)$/,
+    // Bookmark-save mutations whose request variables carry the tweet_id.
+    signalOpPattern: /^(CreateBookmark|BookmarkToFolder|BookmarkAddToFolder|CreateBookmarkToFolder)$/,
+    // Timeline/detail operations cached strictly in memory on active browsing
+    // routes so clicking Bookmark saves the post immediately without extra API calls.
+    ambientOpPattern:
+      /^(HomeTimeline|HomeLatestTimeline|TweetDetail|TweetResultByRestId|TweetResultsByRestIds|UserTweets|UserTweetsAndReplies|UserMedia|UserHighlightsTweets|Likes|SearchTimeline|ListLatestTweetsTimeline|ExplorePage|GenericTimelineById|CommunityTweetsTimeline|CommunitiesExploreTimeline|CommunitiesRankedTimeline|QuoteTweetTimeline|SimilarPosts|ModeratedTimeline|NotificationsTimeline|Bookmarks|BookmarkSearch|BookmarkFolderTimeline|BookmarkFoldersSlice|.*Timeline.*|.*TweetResult.*|.*Article.*)$/,
+    ambientExcludePattern:
+      /^(Create|Delete|Favorite|Unfavorite|Retweet|Unretweet|Pin|Unpin|Mute|Unmute|Block|Unblock|Remove|Update|Set|Mark|Dismiss)/,
 
     portFirst: 8737,
     portLast: 8757,
@@ -111,33 +120,22 @@
     // are the problem and the UI is exonerated.
     hookNetwork: true,
 
-    // Routes this script captures on. Everywhere else it patches nothing and
-    // writes nothing to storage. What still runs is the Tampermonkey menu
-    // registration, the pill, and a poll that reads `location.pathname`.
-    //
-    // `activeRoutes` is a guess about X's routing, and a wrong guess fails
-    // silently: no hooks, no captures, no error. It has been wrong twice. The
-    // second time was `/i/history`, which is not the bookmarks URL and yet
-    // fetches the bookmarks timeline anyway — 120 entries of `/graphql/Bookmarks`
-    // — so capture was disabled on the only page the user was actually reading.
-    // The pill reports the path it read and its verdict, which is how that was
-    // found; trust it over this list when they disagree.
-    //
-    // Reported symptom: x.com failed to load on any route that was not the
-    // bookmarks timeline. The hooks were already gated to the timeline, but the
-    // *rest* of the script was not — it read storage and installed a
-    // document-wide observer on every route, and a boot failure left that
-    // observer running for the life of the tab. Killed the observer, bounded
-    // the wait for `<body>`, and stopped the off-route storage *writes*.
-    //
-    // Gating the pill as well was the overcorrection born of that, and it is
-    // what broke the pill: see `boot`. This list decides what is *captured*,
-    // not what is *visible*.
-    //
-    // This is also the seam for capturing a bookmark at the moment it is made,
-    // which happens on any route and will widen this list rather than remove it.
-    // The route watch below is where that plugs in.
+    // Routes where full timeline pages are captured, plus routes where ambient
+    // tweets are cached in memory for live bookmark-button saves. Sensitive and
+    // unrelated routes (/settings, /messages, /login, /compose) stay untouched.
     activeRoutes: ['/i/bookmarks', '/i/history'],
+    liveRoutes: [
+      '/home',
+      '/explore',
+      '/search',
+      '/notifications',
+      '/i/lists',
+      '/i/communities',
+      '/i/topics',
+      '/i/trends',
+    ],
+    ambientMax: 1500,
+    pendingSignalTtlMs: 5 * 60 * 1000,
 
     // ── thumbnails ─────────────────────────────────────────────────────────
     //
@@ -365,22 +363,63 @@
     lines: null,
     seen: null,
     seenOrder: null,
+    pendingMedia: new Set(),
+    // Parallel to lines. Keep small metadata only, never another copy of a
+    // captured page or image. The persisted wire format is unchanged.
+    pending: [],
 
     ensure() {
       if (this.lines) return;
       const recent = store.getJSON('recentHashes', []);
       this.lines = store.getJSON('queue', []);
+      for (const line of this.lines) {
+        let record;
+        try { record = JSON.parse(line); } catch (_) {}
+        this.index(record);
+      }
       this.seenOrder = recent;
       this.seen = new Set(recent);
     },
 
-    push(line) {
+    index(record, pageIds) {
+      const url = record?.kind === 'media' ? record.url : null;
+      if (url) this.pendingMedia.add(url);
+      let ids = null;
+      if (record?.kind === 'bookmark') {
+        const t = unwrapTweet(record.raw_tweet || record.record);
+        const id = t?.rest_id || t?.legacy?.id_str;
+        if (id) ids = [String(id)];
+      } else if (record?.kind === 'page' && !record.existing_only && !record.embed_ids?.length &&
+                 CFG.opPattern.test(record.op || 'Bookmarks')) {
+        ids = pageIds ?? peek(record.raw).ids;
+      }
+      this.pending.push({ url, ids });
+    },
+
+    bookmarkCount() {
       this.ensure();
-      this.lines.push(line);
+      const unique = new Set();
+      for (const item of this.pending) {
+        if (item.ids) for (const id of item.ids) unique.add(id);
+      }
+      return unique.size;
+    },
+
+    shift() {
+      this.lines.shift();
+      const { url } = this.pending.shift();
+      if (url) this.pendingMedia.delete(url);
+      return url;
+    },
+
+    push(record, pageIds) {
+      this.ensure();
+      this.lines.push(JSON.stringify(record));
+      this.index(record, pageIds);
       // Bound the persisted queue. A user who scrolls 5000 bookmarks with the
       // app closed should not build a 200 MB GM value; the cap is generous and
       // the overflow is surfaced rather than silently dropped.
-      if (this.lines.length > 4000) this.lines.splice(0, this.lines.length - 4000);
+      while (this.lines.length > 4000) this.shift();
       store.setJSON('queue', this.lines);
     },
 
@@ -409,9 +448,22 @@
       return out;
     },
 
-    drop(n) {
-      this.ensure();
-      this.lines.splice(0, n);
+    delivered(batch, report) {
+      const seen = mediaSeenSet();
+      let changed = false;
+      for (const line of batch) {
+        // The size cap may have evicted part of the batch while in flight.
+        if (this.lines[0] !== line) continue;
+        const url = this.shift();
+        if (!url) continue;
+        // A 200 response can still report rejected records. Leave those
+        // previews eligible for another pass.
+        if (!report.problems?.length) {
+          seen.add(deliveredKey(url));
+          changed = true;
+        }
+      }
+      if (changed) mediaSeenSave(seen);
       store.setJSON('queue', this.lines);
     },
 
@@ -434,56 +486,25 @@
     },
   };
 
-  // ── session counters, for the pill ─────────────────────────────────────────
-
-  const session = {
-    pages: 0,
-    posts: 0,
-    refused: 0,
-    thumbs: 0,
-  };
-
-  // ── what the hooks actually saw ────────────────────────────────────────────
-  //
-  // These counters are the whole diagnosis, and not having them is why capture
-  // failing silently has cost so many rounds:
-  //
-  //   `fetches` stays 0        the wrapper is not in the chain at all — the page
-  //                            held a reference to the original `fetch`, or the
-  //                            assignment never took effect.
-  //   `fetches` climbs,
-  //   `matched` stays 0        the wrapper is in the chain and the matcher is
-  //                            wrong; `lastOp` names what it was handed.
-  //   `matched` climbs          the hook is fine and the fault is downstream.
-  //
-  // Shown in the pill, so none of it requires the console.
-  const seen = {
-    fetches: 0,
-    matched: 0,
-    lastOp: null,
-    unmatchedOp: null,
-    oddUrl: null,
-  };
-
-  /**
-   * Count a request the hooks handled. Returns true if it is one to read.
-   */
-  function noteRequest(url) {
-    seen.fetches++;
-    const op = operationName(url);
-    if (op === null) {
-      // A GraphQL-looking URL that `operationName` refused is what X moving the
-      // endpoint looks like, so keep the first one as evidence.
-      if (!seen.oddUrl && url.indexOf('graphql') !== -1) seen.oddUrl = url;
-      return false;
+  // Only the desktop can confirm creation of a bookmark. One batch may
+  // also contain refreshed posts, articles, avatar images and previews.
+  let importedBookmarks = 0;
+  let incompleteCapture = false;
+  function recordReceipt(report) {
+    if (report.problems?.length) incompleteCapture = true;
+    else if (report.seen > 0 || report.media > 0) incompleteCapture = false;
+    if (Number.isSafeInteger(report.bookmarksImported) && report.bookmarksImported > 0) {
+      importedBookmarks += report.bookmarksImported;
     }
-    seen.lastOp = op;
-    if (isCapturedOperation(url)) {
-      seen.matched++;
-      return true;
+    if (Number.isSafeInteger(report.bookmarksSaved) && report.bookmarksSaved > 0) {
+      store.set('lastBookmarkSavedAt', Date.now());
     }
-    if (!seen.unmatchedOp) seen.unmatchedOp = op;
-    return false;
+  }
+
+  function inspectRequest(url) {
+    if (!routeKind()) return null;
+    if (isSignalOperation(url)) return 'signal';
+    return isObservedResponseOperation(url) ? 'response' : null;
   }
 
   // ── URL and body inspection (pure) ─────────────────────────────────────────
@@ -523,11 +544,24 @@
     return op !== null && CFG.articleOpPattern.test(op);
   }
 
-  function isCapturedOperation(url) {
+  function isSignalOperation(url) {
+    const op = operationName(url);
+    return op !== null && CFG.signalOpPattern.test(op);
+  }
+
+  function isAmbientOperation(url) {
+    const op = operationName(url);
+    return (
+      op !== null &&
+      CFG.ambientOpPattern.test(op) &&
+      !CFG.ambientExcludePattern.test(op)
+    );
+  }
+
+  function isObservedResponseOperation(url) {
     const kind = routeKind();
-    if (kind === 'bookmarks') return isBookmarkOperation(url) || isArticleOperation(url);
-    if (kind === 'article') return isArticleOperation(url);
-    return false;
+    if (!kind) return false;
+    return isBookmarkOperation(url) || isArticleOperation(url) || isAmbientOperation(url);
   }
 
   /**
@@ -554,8 +588,8 @@
    * already captured. All this needs is enough for a progress counter and the
    * bottom cursor.
    */
-  function peek(parsed, budget) {
-    const out = { posts: 0, bottomCursor: null, sawTimeline: false };
+  function peek(parsed) {
+    const out = { ids: [], bottomCursor: null, sawTimeline: false };
     const walk = (node, depth) => {
       if (depth > 24 || node === null || typeof node !== 'object') return;
       if (Array.isArray(node)) {
@@ -576,7 +610,7 @@
                 content.itemContent.tweet_results.result;
               // TweetWithVisibilityResults wraps the real tweet one level down.
               const t = r && r.__typename === 'TweetWithVisibilityResults' ? r.tweet : r;
-              if (t && t.rest_id) out.posts++;
+              if (t && t.rest_id) out.ids.push(String(t.rest_id));
             } else if (content.entryType === 'TimelineTimelineCursor') {
               // Capture the BOTTOM cursor only. It is the pagination handle and
               // the honest progress signal; the top cursor is noise.
@@ -708,6 +742,328 @@
     return { ids, parentPostId };
   }
 
+  // ── ambient tweet cache & live CreateBookmark saving (in-memory only) ───────
+
+  const ambientTweets = new Map();
+  const pendingBookmarkSignals = new Map();
+
+  function unwrapTweet(raw) {
+    return raw?.__typename === 'TweetWithVisibilityResults' ? raw.tweet : raw;
+  }
+
+  function statusId() {
+    return /^\/(?:[^/]+|i\/web)\/status\/(\d+)(?:\/|$)/.exec(pathname() || '')?.[1];
+  }
+
+  function tweetRichness(raw) {
+    if (!raw || typeof raw !== 'object') return 0;
+    const t = unwrapTweet(raw);
+    let score = 0;
+    const noteText =
+      t.note_tweet &&
+      t.note_tweet.note_tweet_results &&
+      t.note_tweet.note_tweet_results.result &&
+      t.note_tweet.note_tweet_results.result.text;
+    if (typeof noteText === 'string' && noteText.length > 0) score += 2;
+    const art = t.article && t.article.article_results && t.article.article_results.result;
+    if (art && typeof art === 'object') {
+      score += 1;
+      const blocks = art.content_state && art.content_state.blocks;
+      const plain = art.plain_text;
+      if (
+        (Array.isArray(blocks) && blocks.length > 0) ||
+        (typeof plain === 'string' && plain.trim().length > 0)
+      ) {
+        score += 4;
+      }
+    }
+    const media = t.legacy?.extended_entities?.media || t.legacy?.entities?.media;
+    if (media?.length) score += Math.min(media.length, 4) / 5;
+    return score;
+  }
+
+  function rememberAmbientTweet(id, raw) {
+    if (!id || !/^\d+$/.test(String(id)) || !raw || typeof raw !== 'object') return false;
+    const tweet = unwrapTweet(raw);
+    // Partial tweet references can arrive before the actual detail result.
+    if (typeof tweet?.legacy?.full_text !== 'string' && !tweet?.note_tweet && !tweet?.article) return false;
+    const sid = String(id);
+    const existing = ambientTweets.get(sid);
+    // A short detail response can carry a newer bookmark flag than a cached
+    // long-form result. Keep the flag separate from the original payload.
+    const saved = tweet.legacy?.bookmarked ?? tweet.bookmarked;
+    const score = tweetRichness(raw);
+    const entry = existing || {};
+    if (typeof saved === 'boolean') entry.saved = saved;
+    if (!existing || score >= entry.score) {
+      entry.raw = raw;
+      entry.score = score;
+    }
+    ambientTweets.delete(sid);
+    ambientTweets.set(sid, entry);
+    while (ambientTweets.size > CFG.ambientMax) {
+      const oldest = ambientTweets.keys().next().value;
+      if (oldest === undefined) break;
+      ambientTweets.delete(oldest);
+    }
+    return true;
+  }
+
+  function prunePendingSignals(nowMs) {
+    for (const [id, entry] of pendingBookmarkSignals) {
+      if (nowMs - entry.createdAtMs > CFG.pendingSignalTtlMs) {
+        pendingBookmarkSignals.delete(id);
+      }
+    }
+  }
+
+  function cacheAmbientTweets(parsed) {
+    const newlyCached = [];
+    const walk = (node, depth) => {
+      if (depth > 24 || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+
+      const tn = node.__typename;
+      if (tn === 'User') {
+        // Profile timelines sit under data.user.result, alongside account data.
+        for (const key of ['timeline', 'timeline_v2']) {
+          if (node[key]) walk(node[key], depth + 1);
+        }
+        return;
+      }
+      if (tn === 'UserUnavailable' || tn === 'TweetTombstone') {
+        return;
+      }
+
+      if (tn === 'TweetWithVisibilityResults' && node.tweet && typeof node.tweet === 'object') {
+        const inner = node.tweet;
+        const tid = inner.rest_id || (inner.legacy && inner.legacy.id_str);
+        if (tid && rememberAmbientTweet(tid, node)) {
+          newlyCached.push(String(tid));
+        }
+        if (inner.quoted_status_result) walk(inner.quoted_status_result, depth + 1);
+        if (inner.legacy && inner.legacy.retweeted_status_result) {
+          walk(inner.legacy.retweeted_status_result, depth + 1);
+        }
+        return;
+      }
+
+      if (
+        tn === 'Tweet' ||
+        (node.legacy && typeof node.legacy === 'object' && typeof node.legacy.full_text === 'string')
+      ) {
+        const tid = node.rest_id || (node.legacy && node.legacy.id_str);
+        if (tid && rememberAmbientTweet(tid, node)) {
+          newlyCached.push(String(tid));
+        }
+        if (node.quoted_status_result) walk(node.quoted_status_result, depth + 1);
+        if (node.legacy && node.legacy.retweeted_status_result) {
+          walk(node.legacy.retweeted_status_result, depth + 1);
+        }
+        return;
+      }
+
+      for (const k in node) walk(node[k], depth + 1);
+    };
+
+    try {
+      walk(parsed, 0);
+    } catch (_) {
+      return;
+    }
+
+    if (pendingBookmarkSignals.size > 0 && newlyCached.length > 0) {
+      prunePendingSignals(Date.now());
+      for (let i = 0; i < newlyCached.length; i++) {
+        const sid = newlyCached[i];
+        const pending = pendingBookmarkSignals.get(sid);
+        if (!pending) continue;
+        pendingBookmarkSignals.delete(sid);
+        const entry = ambientTweets.get(sid);
+        if (entry) {
+          emitLiveBookmark(sid, entry, pending.bookmarkedAt, pending.op, pending.via);
+        }
+      }
+    }
+    const focal = statusId();
+    if (focal && newlyCached.includes(focal)) captureSavedStatus(focal);
+  }
+
+  function validSnowflake(val) {
+    if (val === null || val === undefined) return null;
+    const s = String(val).trim();
+    return /^\d+$/.test(s) ? s : null;
+  }
+
+  function extractTweetIdFromVars(vars) {
+    if (!vars || typeof vars !== 'object') return null;
+    return validSnowflake(vars.tweet_id !== undefined ? vars.tweet_id : vars.tweetId);
+  }
+
+  function extractTweetIdFromText(str) {
+    if (typeof str !== 'string' || !str) return null;
+    try {
+      const obj = JSON.parse(str);
+      if (obj && typeof obj === 'object') {
+        if (typeof obj.variables === 'string') {
+          try {
+            const v = JSON.parse(obj.variables);
+            const id = extractTweetIdFromVars(v);
+            if (id) return id;
+          } catch (_) {}
+        } else if (obj.variables && typeof obj.variables === 'object') {
+          const id = extractTweetIdFromVars(obj.variables);
+          if (id) return id;
+        }
+        const topId = extractTweetIdFromVars(obj);
+        if (topId) return topId;
+      }
+    } catch (_) {}
+
+    try {
+      const params = new URLSearchParams(str);
+      const direct = validSnowflake(params.get('tweet_id') || params.get('tweetId'));
+      if (direct) return direct;
+      const vStr = params.get('variables');
+      if (vStr) {
+        const v = JSON.parse(vStr);
+        const id = extractTweetIdFromVars(v);
+        if (id) return id;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function extractTweetIdFromSignal(url, body) {
+    try {
+      if (typeof body === 'string') {
+        const id = extractTweetIdFromText(body);
+        if (id) return id;
+      } else if (body && typeof body === 'object') {
+        if (typeof body.get === 'function') {
+          const direct = validSnowflake(body.get('tweet_id') || body.get('tweetId'));
+          if (direct) return direct;
+          const vStr = body.get('variables');
+          if (typeof vStr === 'string') {
+            const id = extractTweetIdFromText(vStr);
+            if (id) return id;
+          }
+        } else if (
+          typeof TextDecoder === 'function' &&
+          (body instanceof ArrayBuffer || ArrayBuffer.isView(body))
+        ) {
+          const text = new TextDecoder().decode(body);
+          const id = extractTweetIdFromText(text);
+          if (id) return id;
+        }
+      }
+    } catch (_) {}
+
+    if (typeof url === 'string' && url) {
+      try {
+        const u = new URL(url, 'https://x.com');
+        const direct = validSnowflake(
+          u.searchParams.get('tweet_id') || u.searchParams.get('tweetId')
+        );
+        if (direct) return direct;
+        const vStr = u.searchParams.get('variables');
+        if (vStr) {
+          const id = extractTweetIdFromText(vStr);
+          if (id) return id;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function signalResponseSucceeded(text) {
+    if (typeof text !== 'string' || !text.trim()) return true;
+    try {
+      const parsed = JSON.parse(text);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray(parsed.errors) &&
+        parsed.errors.length > 0 &&
+        !parsed.data
+      ) {
+        return false;
+      }
+    } catch (_) {
+      /* non-JSON 2xx stub is fine */
+    }
+    return true;
+  }
+
+  // An already-bookmarked post can arrive without a CreateBookmark request in
+  // this tab. Only the exact status in the address bar is eligible for recovery.
+  function captureSavedStatus(id) {
+    const entry = ambientTweets.get(id);
+    if (!entry || !hooked || (!entry.saved && entry.sentScore === undefined)) return;
+    if (entry.sentScore >= entry.score) {
+      sendMedia(entry.raw, { verify: true });
+      return;
+    }
+    emitLiveBookmark(id, entry, null, 'TweetDetail', 'status');
+  }
+
+  function emitLiveBookmark(tweetId, entry, bookmarkedAt, op, via) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rawTweet = entry.raw;
+    queue.push({
+      v: CFG.wireVersion,
+      kind: 'bookmark',
+      captured_at: nowSec,
+      bookmarked_at: bookmarkedAt,
+      op: op || 'CreateBookmark',
+      via: via,
+      raw_tweet: rawTweet,
+    });
+    entry.sentScore = entry.score;
+    render();
+    recordArticleEmbeds(rawTweet);
+    sendMedia(rawTweet, { verify: true });
+    // The user can close the tab immediately after saving. Send the post now,
+    // independently of thumbnail downloads and the timeline batch timer.
+    void flush();
+    log.info('captured live bookmark', tweetId, op || 'CreateBookmark');
+  }
+
+  function onBookmarkSignal(tweetId, url, responseText, via) {
+    try {
+      const sid = validSnowflake(tweetId);
+      if (!sid) return;
+      if (!signalResponseSucceeded(responseText)) {
+        log.warn('bookmark mutation returned errors, ignored', sid);
+        return;
+      }
+
+      const nowMs = Date.now();
+      const bookmarkedAt = Math.floor(nowMs / 1000);
+      const op = operationName(url) || 'CreateBookmark';
+      const entry = ambientTweets.get(sid);
+      if (entry) {
+        emitLiveBookmark(sid, entry, bookmarkedAt, op, via);
+        return;
+      }
+
+      prunePendingSignals(nowMs);
+      if (pendingBookmarkSignals.has(sid)) pendingBookmarkSignals.delete(sid);
+      pendingBookmarkSignals.set(sid, { bookmarkedAt, op, via, createdAtMs: nowMs });
+      while (pendingBookmarkSignals.size > 200) {
+        const oldest = pendingBookmarkSignals.keys().next().value;
+        if (oldest === undefined) break;
+        pendingBookmarkSignals.delete(oldest);
+      }
+      log.info('queued pending bookmark signal', sid);
+    } catch (e) {
+      log.warn('bookmark signal failed', e);
+    }
+  }
+
   function onBody(url, text, via) {
     try {
       if (typeof text !== 'string' || text.length === 0) return;
@@ -725,25 +1081,24 @@
         return;
       }
 
+      cacheAmbientTweets(parsed);
+
+      const kind = routeKind();
       const op = operationName(url) || 'Bookmarks';
       if (CFG.articleOpPattern.test(op) && !CFG.opPattern.test(op)) {
         if (hasArticleBody(parsed)) {
           recordArticleEmbeds(parsed);
           const hash = bodyHash(text);
           if (queue.firstSight(hash)) {
-            queue.push(
-              JSON.stringify({
-                v: CFG.wireVersion,
-                kind: 'page',
-                captured_at: Math.floor(Date.now() / 1000),
-                op: op,
-                via: via,
-                existing_only: true,
-                raw: parsed,
-              })
-            );
-            session.pages++;
-            session.posts++;
+            queue.push({
+              v: CFG.wireVersion,
+              kind: 'page',
+              captured_at: Math.floor(Date.now() / 1000),
+              op: op,
+              via: via,
+              existing_only: true,
+              raw: parsed,
+            });
             render();
             log.info('captured full article enrichment', op);
           }
@@ -757,20 +1112,16 @@
 
         const hash = bodyHash(text);
         if (queue.firstSight(hash)) {
-          queue.push(
-            JSON.stringify({
-              v: CFG.wireVersion,
-              kind: 'page',
-              captured_at: Math.floor(Date.now() / 1000),
-              op: op,
-              via: via,
-              embed_ids: matched.ids,
-              parent_post_id: matched.parentPostId || undefined,
-              raw: parsed,
-            })
-          );
-          session.pages++;
-          session.posts += matched.ids.length;
+          queue.push({
+            v: CFG.wireVersion,
+            kind: 'page',
+            captured_at: Math.floor(Date.now() / 1000),
+            op: op,
+            via: via,
+            embed_ids: matched.ids,
+            parent_post_id: matched.parentPostId || undefined,
+            raw: parsed,
+          });
           render();
           log.info('captured article embeds', op, matched.ids.length);
         }
@@ -782,7 +1133,11 @@
         return;
       }
 
-      const info = peek(parsed, 0);
+      if (kind !== 'bookmarks' || !CFG.opPattern.test(op)) {
+        return;
+      }
+
+      const info = peek(parsed);
       if (!info.sawTimeline) {
         log.info('no timeline instructions, ignored');
         return;
@@ -790,21 +1145,17 @@
 
       const hash = bodyHash(text);
       if (queue.firstSight(hash)) {
-        const line = JSON.stringify({
+        queue.push({
           v: CFG.wireVersion,
           kind: 'page',
           captured_at: Math.floor(Date.now() / 1000),
           op: op,
           via: via,
           raw: parsed,
-        });
-
-        queue.push(line);
-        session.pages++;
-        session.posts += info.posts;
+        }, info.ids);
         render();
 
-        log.info('captured', op, info.posts, 'posts, cursor', info.bottomCursor);
+        log.info('captured', op, info.ids.length, 'posts, cursor', info.bottomCursor);
       } else {
         log.info('repeat page, ignored', hash);
       }
@@ -841,9 +1192,9 @@
   /** The preview URL we keep for a media item. */
   function thumbUrl(url) {
     if (!CFG.mediaThumbName) return String(url);
-    // The payload's URL is usually bare, but `?format=jpg&name=small` does turn
-    // up. The name is the only parameter we care about, so drop the rest.
-    return String(url).split('?')[0] + '?name=' + CFG.mediaThumbName;
+    const target = new URL(url);
+    target.searchParams.set('name', CFG.mediaThumbName);
+    return target.href;
   }
 
   /**
@@ -869,6 +1220,10 @@
     return targetUrl(item);
   }
 
+  function deliveredKey(url) {
+    return 'delivered:' + CFG.mediaThumbName + ':' + url;
+  }
+
   /**
    * Every media item on a captured page, deduped by URL.
    *
@@ -884,7 +1239,7 @@
     const seen = new Set();
 
     const pushUrl = (postId, url, extra) => {
-      if (!url || seen.has(url)) return;
+      if (!url || seen.has(url) || !/^https:\/\/pbs\.twimg\.com\//i.test(url)) return;
       seen.add(url);
       out.push(Object.assign({ postId: postId ? String(postId) : null, url: String(url) }, extra || {}));
     };
@@ -944,10 +1299,7 @@
           const avatar =
             (node.avatar && node.avatar.image_url) ||
             (legacy && legacy.profile_image_url_https);
-          if (avatar && !seen.has(avatar)) {
-            seen.add(avatar);
-            out.push({ postId: reportPostId || null, url: String(avatar), avatar: true });
-          }
+          pushUrl(reportPostId, avatar, { avatar: true });
         }
       }
 
@@ -1006,12 +1358,20 @@
   /** Fetch one thumbnail and turn it into a wire record. */
   async function fetchThumb(item) {
     const url = targetUrl(item);
-    const r = await gmRequest({
+    const request = {
       method: 'GET',
       url: url,
       responseType: 'arraybuffer',
       timeout: 20000,
-    });
+    };
+    let r = await gmRequest(request).catch(() => null);
+    // One retry for a dropped connection or a transient CDN failure. Never
+    // retry a rate limit, unavailable image or rejected content in a loop.
+    if (!r || [0, 408, 500, 502, 503, 504].includes(r.status)) {
+      await new Promise(resolve => setTimeout(resolve, 750));
+      if (!mediaWorks()) return null;
+      r = await gmRequest(request);
+    }
 
     if (r.status !== 200 || !r.response) {
       log.warn('thumbnail failed', r.status, url);
@@ -1047,17 +1407,27 @@
     if (!items.length) return;
 
     const seen = mediaSeenSet();
-    let added = 0;
+    const added = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const key = mediaKey(item);
-      if (seen.has(key) || mediaInFlight.has(key)) continue;
+      if (queue.pendingMedia.has(item.url) || mediaInFlight.has(key)) continue;
+      if (seen.has(deliveredKey(item.url))) continue;
+      // Before 0.5.3 a seen URL meant downloaded, even if a closing tab lost
+      // the handoff. Recheck legacy entries on a focused save or revisit.
+      if (seen.has(key) && !opts?.verify) continue;
       mediaInFlight.add(key);
-      mediaQueue.push(item);
-      added++;
+      added.push(item);
     }
-    if (!added) return;
-    log.info('thumbnails queued', added);
+    if (!added.length) return;
+    if (opts?.verify) {
+      // Start the saved post's photos before its avatar and background backfill.
+      added.sort((a, b) => Number(!!a.avatar) - Number(!!b.avatar));
+      mediaQueue.unshift(...added);
+    } else {
+      mediaQueue.push(...added);
+    }
+    log.info('thumbnails queued', added.length);
     drainMedia();
   }
 
@@ -1065,7 +1435,6 @@
     if (mediaRunning || mediaQueue.length === 0) return;
     mediaRunning = true;
 
-    const seen = mediaSeenSet();
     let stored = 0;
 
     const worker = async () => {
@@ -1074,24 +1443,18 @@
         try {
           const rec = await fetchThumb(item);
           if (rec) {
-            queue.push(
-              JSON.stringify({
-                v: CFG.wireVersion,
-                kind: 'media',
-                captured_at: Math.floor(Date.now() / 1000),
-                post_id: rec.postId,
-                url: rec.url,
-                mime: rec.mime,
-                data: rec.data,
-              })
-            );
-            // Remembered only once the app has been offered the bytes, so a
-            // navigation mid-fetch costs one retry rather than a lost image.
-            seen.add(mediaKey(item));
-            mediaSeenSave(seen);
-            session.thumbs++;
+            queue.push({
+              v: CFG.wireVersion,
+              kind: 'media',
+              captured_at: Math.floor(Date.now() / 1000),
+              post_id: rec.postId,
+              url: rec.url,
+              mime: rec.mime,
+              data: rec.data,
+            });
             stored++;
-            scheduleFlush();
+            if (ambientTweets.get(rec.postId)?.sentScore !== undefined) void flush();
+            else scheduleFlush();
           }
         } catch (e) {
           log.warn('thumbnail error', e);
@@ -1113,7 +1476,6 @@
     } finally {
       mediaRunning = false;
       if (stored) {
-        mediaSeenSave(seen);
         render();
       }
       if (mediaQueue.length > 0) drainMedia();
@@ -1133,10 +1495,63 @@
       // `intoPage` matters more here than anywhere else: if the page cannot
       // call this, x.com cannot make a single request.
       W.fetch = intoPage(function (input, init) {
+        let url = '';
+        let mode = null;
+        let signalId = null;
+        let signalIdPromise = null;
+        try {
+          url = urlOf(input);
+          mode = inspectRequest(url);
+          if (mode === 'signal') {
+            signalId = extractTweetIdFromSignal(url, init && init.body);
+            if (!signalId && input && typeof input === 'object' && typeof input.clone === 'function') {
+              try {
+                const reqCopy = input.clone();
+                if (reqCopy && typeof reqCopy.text === 'function') {
+                  signalIdPromise = reqCopy.text().then(
+                    intoPage(function (reqText) {
+                      return extractTweetIdFromText(reqText);
+                    }),
+                    intoPage(function () {
+                      return null;
+                    })
+                  );
+                }
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+
         const promise = callOriginal(original, this, arguments);
         try {
-          const url = urlOf(input);
-          if (noteRequest(url)) {
+          if (mode === 'signal') {
+            const syncId = signalId;
+            const asyncIdPromise = signalIdPromise;
+            promise.then(
+              intoPage(function (response) {
+                try {
+                  if (!response || !response.ok) return;
+                  const copy = response.clone();
+                  copy.text().then(
+                    intoPage(function (t) {
+                      if (syncId) {
+                        onBookmarkSignal(syncId, url, t, 'fetch');
+                      } else if (asyncIdPromise && typeof asyncIdPromise.then === 'function') {
+                        asyncIdPromise.then(
+                          intoPage(function (tid) {
+                            if (tid) onBookmarkSignal(tid, url, t, 'fetch');
+                          }),
+                          noop
+                        );
+                      }
+                    }),
+                    noop
+                  );
+                } catch (_) {}
+              }),
+              noop
+            );
+          } else if (mode === 'response') {
             promise.then(
               intoPage(function (response) {
                 try {
@@ -1167,6 +1582,7 @@
   }
 
   const xhrUrls = typeof WeakMap === 'function' ? new WeakMap() : null;
+  const xhrSignalIds = typeof WeakMap === 'function' ? new WeakMap() : null;
 
   function hookXhr() {
     try {
@@ -1183,27 +1599,46 @@
         try {
           if (xhrUrls) xhrUrls.set(this, url);
           else this.__xdlUrl = url;
-          noteRequest(url);
+          if (xhrSignalIds) xhrSignalIds.delete(this);
+          else this.__xdlSignalId = null;
         } catch (_) {}
         return callOriginal(originalOpen, this, arguments);
       });
 
-      proto.send = intoPage(function () {
+      proto.send = intoPage(function (body) {
         try {
           const self = this;
+          const url = (xhrUrls ? xhrUrls.get(self) : self.__xdlUrl) || '';
+          if (isSignalOperation(url) && routeKind() !== null) {
+            const tid = extractTweetIdFromSignal(url, body);
+            if (tid) {
+              if (xhrSignalIds) xhrSignalIds.set(self, tid);
+              else self.__xdlSignalId = tid;
+            }
+          }
           self.addEventListener(
             'load',
             intoPage(function () {
               try {
                 if (self.status < 200 || self.status >= 300) return;
-                const url = (xhrUrls ? xhrUrls.get(self) : self.__xdlUrl) || '';
-                if (!isCapturedOperation(url)) return;
-                // responseText throws for arraybuffer/blob response types.
+                const reqUrl = (xhrUrls ? xhrUrls.get(self) : self.__xdlUrl) || '';
                 const type = self.responseType;
                 if (type && type !== 'text' && type !== 'json') return;
+                if (isSignalOperation(reqUrl) && routeKind() !== null) {
+                  const tid =
+                    (xhrSignalIds ? xhrSignalIds.get(self) : self.__xdlSignalId) ||
+                    extractTweetIdFromSignal(reqUrl, null);
+                  if (!tid) return;
+                  const text =
+                    type === 'json' ? JSON.stringify(self.response) : self.responseText;
+                  onBookmarkSignal(tid, reqUrl, text, 'xhr');
+                  return;
+                }
+                if (!isObservedResponseOperation(reqUrl)) return;
+                // responseText throws for arraybuffer/blob response types.
                 const text =
                   type === 'json' ? JSON.stringify(self.response) : self.responseText;
-                onBody(url, text, 'xhr');
+                onBody(reqUrl, text, 'xhr');
               } catch (_) {}
             })
           );
@@ -1260,14 +1695,45 @@
     }
   }
 
+  const NON_PROFILE_TOP_SEGMENTS = new Set([
+    'i',
+    'login',
+    'logout',
+    'signup',
+    'account',
+    'settings',
+    'messages',
+    'compose',
+    'oauth',
+    'sessions',
+    'tos',
+    'privacy',
+    'rules',
+    'about',
+    'help',
+    'jobs',
+    'intent',
+    'share',
+    'download',
+  ]);
+
   function routeKind() {
     const p = pathname();
     if (typeof p !== 'string') return null;
     if (CFG.activeRoutes.some((r) => p === r || p.startsWith(r + '/'))) {
       return 'bookmarks';
     }
-    if (/^\/i\/article(\/|$)/.test(p) || /^\/[^/]+\/(article|status)\/\d+/.test(p)) {
+    if (/^\/i\/article(\/|$)/.test(p) || /^\/(?:[^/]+|i\/web)\/(article|status)\/\d+/.test(p)) {
       return 'article';
+    }
+    if (p === '/' || CFG.liveRoutes.some((r) => p === r || p.startsWith(r + '/'))) {
+      return 'live';
+    }
+    const profileMatch = p.match(
+      /^\/([A-Za-z0-9_]{1,32})(?:\/(with_replies|highlights|articles|media|likes|lists))?\/?$/
+    );
+    if (profileMatch && !NON_PROFILE_TOP_SEGMENTS.has(profileMatch[1].toLowerCase())) {
+      return 'live';
     }
     return null;
   }
@@ -1330,28 +1796,39 @@
    * here: the timeline's first request happens after the route settles, so the
    * hooks are always installed before there is anything to catch.
    *
-   * This poll is the *only* thing that runs on a route we do not work on, and
-   * it reads nothing but `location.pathname`. That restraint is the fix for
-   * "any page that is not the bookmarks page fails to load": a document-start
-   * script that touches storage and the DOM on every route is a script that can
-   * break every route, and this one did.
+   * The capture gate needs only the path. The independent status button also
+   * uses this tick to notice when X replaces its floating controls.
    */
   function watchRoute(onActive, onInactive) {
     let active = null;
+    let lastPath = null;
     const check = () => {
+      ui?.syncDock?.();
       let now;
+      let path = null;
       try {
         now = routeIsActive();
+        path = pathname();
       } catch (_) {
         return;
       }
-      if (now === active) return;
+      if (now === active) {
+        if (path !== lastPath) {
+          lastPath = path;
+          // A single-page navigation can show a detail response cached before
+          // the address bar changed, with no further network response.
+          if (now) captureSavedStatus(statusId());
+          if (ui && !ui.panel.hidden) render();
+        }
+        return;
+      }
       active = now;
+      lastPath = path;
       // Once per transition, so the gate's decision is on the record. Without
       // it, "the route is not ours" and "this script never ran" read the same.
       // `log`, not `info`, for the same reason as the beacon above.
       try {
-        console.log('[xitter-dl] route ' + (now ? 'active' : 'inactive'), pathname());
+        console.log('[xitter-dl] route ' + (now ? 'active' : 'inactive'), path);
       } catch (_) {}
       if (now) onActive();
       else onInactive();
@@ -1466,6 +1943,7 @@
     flushing = true;
     try {
       const port = await findPort();
+      if (store.get('secret', null) !== secret) return;
       if (!port) {
         setStatus('app-not-running');
         return;
@@ -1490,28 +1968,33 @@
             },
           });
         } catch (e) {
-          setStatus('app-not-running');
+          if (store.get('secret', null) === secret) setStatus('app-not-running');
           return; // keep the batch queued
         }
 
+        if (store.get('secret', null) !== secret) return;
         if (r.status === 200) {
-          queue.drop(batch.length);
           let report = {};
           try {
             report = JSON.parse(r.responseText);
           } catch (_) {}
+          if (report?.ok !== true) {
+            setStatus('error');
+            return;
+          }
+          queue.delivered(batch, report);
+          recordReceipt(report);
           if (typeof report.bundledScriptVersion === 'string' && report.bundledScriptVersion.trim()) {
             appScriptVersion = report.bundledScriptVersion.trim();
           }
-          setStatus('ok', report);
+          setStatus('ok');
         } else if (r.status === 401) {
           // The secret was revoked, or belongs to a previous install.
-          store.set('secret', null);
+          forgetPairing();
           setStatus('needs-pairing');
-          render();
           return;
         } else {
-          setStatus('error', { error: 'HTTP ' + r.status });
+          setStatus('error');
           return; // keep the batch queued and retry later
         }
       }
@@ -1521,6 +2004,13 @@
   }
 
   // ── pairing ────────────────────────────────────────────────────────────────
+
+  function forgetPairing() {
+    store.set('secret', null);
+    store.set('lastBookmarkSavedAt', null);
+    importedBookmarks = 0;
+    incompleteCapture = false;
+  }
 
   async function redeem(code) {
     const port = await findPort();
@@ -1545,7 +2035,6 @@
     store.set('secret', j.secret);
     if (j.port) store.set('port', j.port);
     setStatus('ok');
-    render();
     flush();
     return j;
   }
@@ -1559,6 +2048,7 @@
     statusCheckInFlight = (async () => {
       try {
         const port = await findPort();
+        if (store.get('secret', null) !== secret) return false;
         if (!port) {
           setStatus('app-not-running');
           return false;
@@ -1572,6 +2062,7 @@
           },
           timeout: 3000,
         });
+        if (store.get('secret', null) !== secret) return false;
         if (r.status === 200) {
           let j = {};
           try {
@@ -1584,14 +2075,14 @@
           return true;
         }
         if (r.status === 401) {
-          store.set('secret', null);
+          forgetPairing();
           setStatus('needs-pairing');
-          render();
           return false;
         }
+        setStatus('error');
         return false;
       } catch (_) {
-        setStatus('app-not-running');
+        if (store.get('secret', null) === secret) setStatus('app-not-running');
         return false;
       } finally {
         statusCheckInFlight = null;
@@ -1652,7 +2143,6 @@
         store.set('secret', p.secret);
         if (p.port) store.set('port', p.port);
         setStatus('ok');
-        render();
         flush();
         return;
       }
@@ -1666,15 +2156,9 @@
     if (!cancelled) throw new Error('Timed out waiting for approval in xitter-dl.');
   }
 
-  // ── the pill ───────────────────────────────────────────────────────────────
-  //
-  // Small, bottom-right, and inert unless clicked. Styled in a shadow root so
-  // X's CSS reset cannot reach it and ours cannot leak out.
+  // ── the capture menu ──────────────────────────────────────────────────────
 
-  let shadow = null;
-  let pillEl = null;
-  let panelEl = null;
-  let statusText = 'starting';
+  let ui = null;
   let statusKind = 'idle';
   let appScriptVersion = null;
 
@@ -1698,23 +2182,36 @@
     return false;
   }
 
-  function setStatus(kind, detail) {
+  function setStatus(kind) {
     statusKind = kind;
-    statusText =
-      kind === 'ok'
-        ? 'connected'
-        : kind === 'needs-pairing'
-        ? 'not paired'
-        : kind === 'app-not-running'
-        ? 'app not running'
-        : kind === 'error'
-        ? (detail && detail.error) || 'error'
-        : kind === 'idle'
-        ? 'waiting for bookmarks'
-        : kind === 'hooks-off'
-        ? 'hooks off'
-        : kind;
     render();
+  }
+
+  // A remembered pairing is distinct from a successful connection. A delayed
+  // bridge response must also respect a route change or disabled capture.
+  function captureStatus() {
+    if (!routeIsActive()) {
+      return { label: 'Paused', note: 'Capture is paused on this page' };
+    }
+    if (started && !canHook) {
+      return { label: 'Capture off', tone: 'bad', note: 'Firefox cannot patch fetch safely' };
+    }
+    if (!hooked && started) {
+      return { label: 'Capture off', note: 'Capture is disabled in the userscript menu' };
+    }
+    switch (statusKind) {
+      case 'ok':
+        if (incompleteCapture) return { label: 'Sync issue', tone: 'warn', note: 'Some items didn’t sync. Reopen Bookmarks to retry.' };
+        return { label: 'Connected', tone: 'ok' };
+      case 'needs-pairing':
+        return { label: 'Not paired', tone: 'unpaired', note: 'Connect with the app or enter a code' };
+      case 'app-not-running':
+        return { label: 'App offline', tone: 'warn', note: 'Open the desktop app to reconnect' };
+      case 'error':
+        return { label: 'Sync failed', tone: 'bad', note: 'Check that xitter-dl is running' };
+      default:
+        return { label: 'Checking…' };
+    }
   }
 
   // Body specifically, never `documentElement`.
@@ -1735,8 +2232,191 @@
     }
   }
 
+  function append(parent, tag, className, text) {
+    const el = pageDoc().createElement(tag);
+    if (className) el.className = className;
+    if (text) el.textContent = text;
+    if (tag === 'button') el.type = 'button';
+    parent.appendChild(el);
+    return el;
+  }
+
+  // Same quill as ui/public/xitter-dl.svg, embedded so the button works offline.
+  function appendMark(button) {
+    const D = pageDoc();
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = D.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const quill = D.createElementNS(ns, 'path');
+    quill.setAttribute('d', 'M1.5 17.5 8.15 7.44C10.1 4.49 13.13 3 16.58 3H23l-5.19 6.75h-5.26l3.32 2.12C13.85 14.18 11.3 15 8.44 15H6.09l-1.78 2.5H1.5ZM1 19.5h19L18.16 22H1z');
+    quill.setAttribute('fill', 'currentColor');
+    svg.appendChild(quill);
+    button.appendChild(svg);
+  }
+
+  // X's floating controls are outside the feed. Probe the narrow strip where
+  // they live, even when our own button covers a newly inserted control.
+  // This works across locales without relying on X's generated class names.
+  function findDockStack(D, wrap, width, height, previous) {
+    const stack = [];
+    const x = width - 44;
+    const fixed = el => {
+      for (let node = el; node && node !== D.body; node = node.parentElement) {
+        if (D.defaultView.getComputedStyle(node).position === 'fixed') return true;
+      }
+      return false;
+    };
+    // On a docked stream the player has its own buttons. Skip the entire
+    // player, including its header, and start with the row above it.
+    const prior = previous[0]?.isConnected ? previous[0].getBoundingClientRect() : null;
+    const known = prior?.width && prior.top > 0 && prior.bottom <= height;
+    let player = null;
+    for (const el of known ? [] : D.elementsFromPoint(x, height - 32)) {
+      if (el === wrap || el === D.body || el === D.documentElement) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 160 || r.height < 90 || r.top < 8 || width - r.right > 56) continue;
+      // Include the stream's title bar, but not the whole column of controls.
+      if (player && player.top - r.top > 84) break;
+      if (el.querySelector('video, [data-testid="videoPlayer"]') && fixed(el)) {
+        player = r;
+      }
+    }
+    const start = known ? prior.top + prior.height / 2 : (player?.top ?? height) - 32;
+    let below = null;
+    for (let y = start; y > 0 && y > start - 720; y -= 34) {
+      let found = false;
+      for (const el of D.elementsFromPoint(x, y)) {
+        if (el === wrap || el === D.body || el === D.documentElement) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.width > 76 || Math.abs(r.width - r.height) > 5 ||
+            width - r.right > 42 || r.right > width + 1) continue;
+        if (el.closest('article, [data-testid="videoPlayer"], [data-testid="videoComponent"]')) continue;
+        if (!el.matches('button, a, [role="button"], [role="link"]') && !el.querySelector('svg')) continue;
+        if (!fixed(el)) continue;
+        if (below && (Math.abs(below.right - r.right) > 5 || below.top - r.bottom > 26)) continue;
+        stack.push(el);
+        below = r;
+        y = r.top;
+        found = true;
+        break;
+      }
+      if (stack.length && !found) break;
+    }
+    return { stack, player };
+  }
+
+  function followDock(D, wrap, dock) {
+    const view = D.defaultView;
+    if (!view || !D.elementsFromPoint) return;
+    let stack = [];
+    let player = null;
+    let frame = 0;
+    let until = 0;
+    let last = '';
+    let watched = null;
+    let band = '';
+    let observer;
+
+    // A player can pop in without any transition or resize event. Watch just
+    // the top button in a narrow horizontal band so a jump wakes us at once.
+    function watchButton(button, rect, height) {
+      if (typeof IntersectionObserver !== 'function') return;
+      const margin = button
+        ? (1 - Math.floor(rect.top)) + 'px 0px ' + (1 - Math.floor(height - rect.bottom)) + 'px 0px'
+        : '';
+      if (button === watched && margin === band) return;
+      observer?.disconnect();
+      watched = button;
+      band = margin;
+      if (!button) return;
+      observer = new IntersectionObserver(([entry]) => {
+        if (entry.target === watched && Math.abs(entry.boundingClientRect.top - rect.top) > 1) wake();
+      }, { rootMargin: margin, threshold: 1 });
+      observer.observe(button);
+    }
+
+    function place(discover) {
+      if (D.hidden || !wrap.isConnected) return;
+      const width = D.documentElement.clientWidth;
+      const height = D.documentElement.clientHeight;
+      if (!width || !height) return;
+      if (discover) ({ stack, player } = findDockStack(D, wrap, width, height, stack));
+      const button = stack[stack.length - 1];
+      const top = button?.getBoundingClientRect() || player;
+      if (discover) watchButton(button, top, height);
+      const next = stack[stack.length - 2]?.getBoundingClientRect();
+      if (!top?.width) {
+        if (last) {
+          dock.style.cssText = '';
+          dock.removeAttribute('data-side');
+          last = '';
+        }
+        return;
+      }
+
+      const size = top === player ? (width <= 480 ? 44 : 56) : top.width;
+      const spacing = next ? next.top - top.bottom : 12;
+      const gap = spacing >= 4 && spacing <= 26 ? spacing : 12;
+      let edge = width - top.right;
+      let base = height - top.top + gap;
+      // A short window can run out of space above the stack. Only then
+      // share the top row, keeping both controls clickable.
+      if (height - base - size < 8 && top !== player) {
+        edge = width - top.left + gap;
+        base = height - top.bottom;
+      }
+      base = Math.max(8, Math.min(base, height - size - 8));
+      const css = '--edge:' + edge + 'px;--base:' + base + 'px;--size:' + size + 'px';
+      const side = height - base - size < 320;
+      if (last === css + side) return;
+      last = css + side;
+      dock.style.cssText = css;
+      dock.toggleAttribute('data-side', side);
+    }
+
+    // Follow the actual rendered position through X's player transitions.
+    // Only read the known buttons during motion, then stop requesting frames.
+    function track(now) {
+      frame = 0;
+      if (D.hidden || !wrap.isConnected) return;
+      const done = now >= until || !stack[0]?.isConnected;
+      if (done) sync();
+      else {
+        place(false);
+        frame = requestAnimationFrame(track);
+      }
+    }
+    function wake() {
+      if (D.hidden || !wrap.isConnected) return;
+      until = performance.now() + 600;
+      if (!frame) {
+        sync();
+        if (stack.length) frame = requestAnimationFrame(track);
+      }
+    }
+    function onMotion(event) {
+      if (event.type === 'transitionrun' && !/^(transform|translate|bottom|top|height|margin-bottom)$/.test(event.propertyName)) return;
+      if (event.target !== wrap && stack.some(button => event.target.contains(button))) wake();
+    }
+    D.addEventListener('transitionrun', onMotion, true);
+    D.addEventListener('animationstart', onMotion, true);
+    for (const type of ['playing', 'ended', 'emptied', 'fullscreenchange', 'visibilitychange']) {
+      D.addEventListener(type, wake, true);
+    }
+    view.addEventListener('resize', wake);
+    function sync() {
+      // A transient layout or a restricted DOM must never interrupt capture.
+      try {
+        if (!frame) place(true);
+      } catch (_) {}
+    }
+    sync();
+    return sync;
+  }
+
   function ensureUi() {
-    if (pillEl && pillEl.isConnected) return true;
+    if (ui && ui.pill.isConnected) return true;
     const parent = host();
     if (!parent) return false;
     const D = pageDoc();
@@ -1744,72 +2424,330 @@
     try {
       const wrap = D.createElement('div');
       wrap.id = CFG.uiAnchorId;
-      // The anchor itself is zero-size; all visuals live inside the shadow root.
       wrap.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
-      shadow = wrap.attachShadow(toPageObj({ mode: 'open' }));
-
-      const style = D.createElement('style');
+      const shadow = wrap.attachShadow(toPageObj({ mode: 'open' }));
+      const style = append(shadow, 'style');
       style.textContent = `
         :host { all: initial; }
-        * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-        .pill {
-          position: fixed; right: 16px; bottom: 16px;
-          display: flex; align-items: center; gap: 8px;
-          height: 34px; padding: 0 12px; border-radius: 17px;
-          background: rgba(15,20,25,.92); color: #e7e9ea;
-          border: 1px solid rgba(255,255,255,.14);
-          font-size: 12px; font-weight: 600; letter-spacing: .01em;
-          cursor: pointer; user-select: none;
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        .dock {
+          --edge: 20px;
+          --base: 12px;
+          --size: 56px;
+          --surface: #000;
+          --border: #2f3336;
+          --ink: #e7e9ea;
+          --muted: #969fa6;
+          --hover: #16181c;
+          --accent: #1d9bf0;
+          --ease: cubic-bezier(.2, .7, .2, 1);
+          position: fixed;
+          right: var(--edge);
+          bottom: var(--base);
+          color: var(--ink);
+          font: 400 13px/20px TwitterChirp, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          font-variant-numeric: tabular-nums;
+          color-scheme: dark;
+          direction: ltr;
+          text-align: left;
         }
-        .pill:hover { background: rgba(15,20,25,1); }
-        .dot { width: 7px; height: 7px; border-radius: 50%; background: #71767b; flex: none; }
-        .dot.ok { background: #00ba7c; }
-        .dot.warn { background: #ffd400; }
-        .dot.bad { background: #f4212e; }
-        .panel {
-          position: fixed; right: 16px; bottom: 58px; width: 300px;
-          background: #000; color: #e7e9ea;
-          border: 1px solid rgba(255,255,255,.14); border-radius: 14px;
-          padding: 14px; font-size: 13px; line-height: 1.45;
+        .dock.dim {
+          --surface: #15202b;
+          --border: #38444d;
+          --ink: #fff;
+          --muted: #a5b4c0;
+          --hover: #1e2d3b;
         }
-        .panel[hidden] { display: none; }
-        h4 { margin: 0 0 6px; font-size: 13px; font-weight: 700; }
-        p { margin: 0 0 10px; color: #71767b; font-size: 12px; }
-        .row { display: flex; gap: 6px; }
-        input {
-          flex: 1; min-width: 0; height: 34px; padding: 0 10px;
-          background: #16181c; color: #e7e9ea;
-          border: 1px solid rgba(255,255,255,.14); border-radius: 8px;
-          font-size: 14px; letter-spacing: .12em; text-transform: uppercase;
+        .dock.light {
+          --surface: #fff;
+          --border: #cfd9de;
+          --ink: #0f1419;
+          --muted: #536471;
+          --hover: #eff3f4;
+          color-scheme: light;
         }
-        input:focus { outline: none; border-color: #1d9bf0; }
+        button, input {
+          margin: 0;
+          padding: 0;
+          border: 0;
+          background: none;
+          color: inherit;
+          font: inherit;
+        }
         button {
-          height: 34px; padding: 0 12px; border-radius: 8px; border: 0;
-          background: #eff3f4; color: #0f1419; font-weight: 700; font-size: 13px;
           cursor: pointer;
+          font-weight: 500;
+          transition: color 120ms var(--ease), background-color 120ms var(--ease), border-color 120ms var(--ease);
         }
-        button:disabled { opacity: .5; cursor: default; }
-        .stat { color: #71767b; font-size: 12px; margin-top: 10px; }
-        .err { color: #f4212e; font-size: 12px; margin-top: 8px; }
-        .okline { color: #00ba7c; font-size: 12px; margin-top: 8px; }
+        button:focus-visible, input:focus-visible {
+          outline: 2px solid var(--accent);
+          outline-offset: 2px;
+        }
+        button:disabled { opacity: .55; cursor: default; }
+        .pill {
+          position: relative;
+          display: grid;
+          place-items: center;
+          width: var(--size);
+          height: var(--size);
+          border-radius: 16px;
+          border: 1px solid var(--border);
+          background: var(--surface);
+          box-shadow: 0 0 12px rgb(128 128 128 / 30%);
+        }
+        .pill:hover, .pill[aria-expanded="true"] { background: var(--hover); }
+        .pill svg { display: block; width: 28px; height: 28px; }
+        .dot {
+          display: inline-block;
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          background: var(--muted);
+          flex: none;
+        }
+        .pill .dot {
+          position: absolute;
+          bottom: 5px;
+          right: 5px;
+          box-shadow: 0 0 0 2px var(--surface);
+        }
+        .dot.ok { background: #00c587; }
+        .dot.warn { background: #ffbf47; }
+        .dot.unpaired { background: var(--surface); border: 2px solid #ffbf47; }
+        .dot.bad { background: #ff637b; }
+        .tooltip {
+          position: absolute;
+          right: calc(100% + 8px);
+          top: 50%;
+          transform: translateY(-50%);
+          width: max-content;
+          max-width: calc(100vw - var(--edge) - var(--size) - 20px);
+          padding: 6px 12px;
+          border-radius: 8px;
+          background: #242c33;
+          color: #eff3f4;
+          pointer-events: none;
+          visibility: hidden;
+          opacity: 0;
+          transition: opacity 120ms var(--ease);
+        }
+        .pill[aria-expanded="false"]:is(:hover, :focus-visible) + .tooltip {
+          visibility: visible;
+          opacity: 1;
+          transition-delay: 240ms;
+        }
+        .panel {
+          position: absolute;
+          right: 0;
+          bottom: calc(100% + 8px);
+          width: min(240px, 100vw - var(--edge) - 12px);
+          max-height: calc(100dvh - var(--base) - var(--size) - 20px);
+          overflow: auto;
+          overscroll-behavior: contain;
+          overflow-wrap: anywhere;
+          scrollbar-width: thin;
+          padding: 8px 12px 12px;
+          border-radius: 16px;
+          background: var(--surface);
+          border: 1px solid var(--border);
+          box-shadow: 0 8px 32px rgb(0 0 0 / .18);
+          animation: reveal 160ms var(--ease);
+        }
+        .dock[data-side] .panel {
+          right: calc(100% + 10px);
+          top: 0;
+          bottom: auto;
+          width: min(240px, 100vw - var(--edge) - var(--size) - 18px);
+          max-height: calc(100dvh - 16px);
+          translate: 0 clamp(calc(var(--base) + var(--size) + 8px - 100dvh), calc(var(--size) - 100%), 0px);
+        }
+        .header, .state, .row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+        }
+        .header { min-height: 28px; }
+        .brand { font-size: 15px; font-weight: 700; flex: none; }
+        .state { gap: 6px; color: var(--muted); line-height: 16px; }
+        .state .dot { width: 6px; height: 6px; }
+        p { margin: 0; color: var(--muted); line-height: 18px; }
+        p:empty, .pairing:empty { display: none; }
+        .note { margin-top: 2px; }
+        .update, .pairing { margin-top: 8px; }
+        .update { color: var(--ink); }
+        .pairing p { margin-top: 4px; }
+        .primary, input {
+          height: 36px;
+          min-width: 0;
+          padding: 0 12px;
+          border-radius: 8px;
+        }
+        .primary { background: var(--ink); color: var(--surface); font-weight: 600; }
+        .primary:hover { opacity: .88; }
+        .connect { width: 100%; }
+        .row { margin-top: 8px; }
+        input { flex: 1; border: 1px solid var(--border); background: var(--surface); }
+        input::placeholder { color: var(--muted); }
+        .row button { color: var(--ink); background: var(--hover); }
+        .err { color: #ff8292; }
+        .light .err { color: #b81932; }
+        .more {
+          display: grid;
+          place-items: center;
+          flex: none;
+          width: 28px;
+          height: 28px;
+          margin: 0 -5px 0 auto;
+          color: var(--muted);
+          border-radius: 50%;
+        }
+        .more::before {
+          content: "";
+          width: 3px;
+          height: 3px;
+          border-radius: 50%;
+          background: currentColor;
+          box-shadow: -6px 0, 6px 0;
+        }
+        .more:hover, .more[aria-expanded="true"] {
+          color: var(--accent);
+          background: rgb(29 155 240 / 10%);
+        }
+        .options { border-top: 1px solid var(--border); margin: 10px -12px -8px; padding-top: 4px; }
+        .options button {
+          display: block;
+          width: 100%;
+          padding: 7px 12px;
+          text-align: left;
+          font-weight: 600;
+        }
+        .options button:hover { background: var(--hover); }
+        .unpair { color: #f4212e; }
+        @media (max-width: 480px) {
+          .dock { --edge: 16px; --base: 72px; --size: 44px; }
+          .pill { border-radius: 12px; }
+          .pill svg { width: 24px; height: 24px; }
+          .pill .dot { right: 3px; bottom: 3px; }
+        }
+        @keyframes reveal {
+          from { opacity: 0; transform: translateY(4px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .panel { animation: none; }
+          button, .tooltip { transition: none; }
+        }
       `;
 
-      pillEl = D.createElement('div');
-      pillEl.className = 'pill';
-      pillEl.addEventListener('click', () => {
-        if (panelEl) panelEl.hidden = !panelEl.hidden;
-        if (panelEl && !panelEl.hidden) refreshPairingHint();
+      const dock = append(shadow, 'div', 'dock');
+      // X's display choice can differ from the operating system theme.
+      function matchSurface() {
+        const color = D.defaultView?.getComputedStyle(parent).backgroundColor;
+        if (color === 'rgb(255, 255, 255)') dock.className = 'dock light';
+        else if (color === 'rgb(21, 32, 43)') dock.className = 'dock dim';
+        else dock.className = 'dock';
+      }
+      matchSurface();
+      if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', matchSurface);
+      const pill = append(dock, 'button', 'pill');
+      pill.setAttribute('aria-controls', 'capture-panel');
+      pill.setAttribute('aria-expanded', 'false');
+      appendMark(pill);
+      const dot = append(pill, 'span', 'dot');
+      const tooltip = append(dock, 'span', 'tooltip');
+      tooltip.setAttribute('aria-hidden', 'true');
+      const panel = append(dock, 'section', 'panel');
+      panel.id = 'capture-panel';
+      panel.setAttribute('aria-label', 'xitter-dl capture');
+      panel.hidden = true;
+
+      const header = append(panel, 'div', 'header');
+      append(header, 'span', 'brand', 'xitter-dl');
+      const state = append(header, 'span', 'state');
+      state.setAttribute('role', 'status');
+      const stateDot = append(state, 'span', 'dot');
+      const label = append(state, 'span');
+      const more = append(header, 'button', 'more');
+      more.setAttribute('aria-label', 'More options');
+      more.setAttribute('aria-expanded', 'false');
+      more.setAttribute('aria-controls', 'capture-options');
+      const note = append(panel, 'p', 'note');
+      note.setAttribute('aria-live', 'polite');
+      const update = append(panel, 'p', 'update');
+      const pairing = append(panel, 'div', 'pairing');
+      const options = append(panel, 'div', 'options');
+      options.id = 'capture-options';
+      options.hidden = true;
+      const copy = append(options, 'button', 'copy', 'Copy diagnostics');
+      const unpair = append(options, 'button', 'unpair', 'Unpair browser');
+      ui = {
+        pill, dot, tooltip, panel, stateDot, label, note, update, pairing,
+        unpair, paired: null,
+      };
+
+      function setOptions(open) {
+        options.hidden = !open;
+        more.setAttribute('aria-expanded', String(open));
+        copy.textContent = 'Copy diagnostics';
+      }
+      let refreshTimer;
+      function dismissOutside(event) {
+        if (event.target !== wrap) setOpen(false);
+      }
+      function setOpen(open) {
+        panel.hidden = !open;
+        pill.setAttribute('aria-expanded', String(open));
+        if (open) {
+          matchSurface();
+          render();
+          D.addEventListener('pointerdown', dismissOutside, true);
+          refreshTimer = setInterval(render, 15000);
+          if (routeIsActive() && hooked && store.get('secret', null)) void checkBridgeStatus();
+        } else {
+          D.removeEventListener('pointerdown', dismissOutside, true);
+          clearInterval(refreshTimer);
+          setOptions(false);
+        }
+      }
+      pill.addEventListener('click', () => setOpen(panel.hidden));
+      shadow.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || panel.hidden) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!options.hidden) {
+          setOptions(false);
+          more.focus();
+        } else {
+          setOpen(false);
+          pill.focus();
+        }
       });
-
-      panelEl = D.createElement('div');
-      panelEl.className = 'panel';
-      panelEl.hidden = true;
-
-      shadow.appendChild(style);
-      shadow.appendChild(pillEl);
-      shadow.appendChild(panelEl);
+      more.addEventListener('click', () => setOptions(options.hidden));
+      copy.addEventListener('click', async () => {
+        // Explicitly requested, local clipboard only. No post IDs, paths,
+        // network operation names, URLs or credentials.
+        const report = [
+          'xitter-dl ' + CFG.scriptVersion,
+          captureStatus().label,
+          'Capture: ' + (hooked ? 'on' : 'off'),
+          'Pending bookmarks: ' + queue.bookmarkCount(),
+          'Pending previews: ' + queue.pendingMedia.size,
+        ].join('\n');
+        try {
+          await navigator.clipboard.writeText(report);
+          copy.textContent = 'Copied';
+        } catch (_) {
+          copy.textContent = 'Clipboard unavailable';
+        }
+      });
+      unpair.addEventListener('click', () => {
+        setOptions(false);
+        forgetPairing();
+        setStatus('needs-pairing');
+      });
       parent.appendChild(wrap);
-      render();
+      ui.syncDock = followDock(D, wrap, dock);
       return true;
     } catch (e) {
       loudly('could not build the pill', e);
@@ -1817,187 +2755,129 @@
     }
   }
 
-  function refreshPairingHint() {
-    if (!panelEl) return;
-    const D = pageDoc();
-    const paired = !!store.get('secret', null);
-    panelEl.innerHTML = '';
+  function buildPairingForm(parent) {
+    const connect = append(parent, 'button', 'primary connect', 'Connect to xitter-dl');
+    const row = append(parent, 'div', 'row');
+    const input = append(row, 'input');
+    input.placeholder = 'ABCD-2345';
+    input.setAttribute('aria-label', 'Pairing code');
+    input.maxLength = 12;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    const pair = append(row, 'button', 'primary', 'Pair');
+    const msg = append(parent, 'p');
+    msg.setAttribute('role', 'status');
 
-    const h = D.createElement('h4');
-    h.textContent = paired ? 'Paired' : 'Pair with xitter-dl';
-    panelEl.appendChild(h);
+    connect.addEventListener('click', async () => {
+      connect.disabled = true;
+      msg.className = '';
+      msg.textContent = 'Looking for xitter-dl…';
+      try {
+        await requestOneClickPair((text) => {
+          msg.textContent = text;
+        });
+      } catch (e) {
+        msg.className = 'err';
+        msg.textContent = e.message || String(e);
+      } finally {
+        connect.disabled = false;
+      }
+    });
 
-    const p = D.createElement('p');
-    p.textContent = paired
-      ? 'Captures are being filed into your local library.'
-      : 'Open the app, click Pair, and type the code it shows. You only do this once.';
-    panelEl.appendChild(p);
-
-    if (appScriptVersion && versionIsOlder(CFG.scriptVersion, appScriptVersion)) {
-      const upd = D.createElement('p');
-      upd.className = 'err';
-      upd.textContent =
-        'Update available: xitter-dl has v' +
-        appScriptVersion +
-        ' (running v' +
-        CFG.scriptVersion +
-        '). Click Update userscript in the app.';
-      panelEl.appendChild(upd);
+    async function submit() {
+      if (pair.disabled) return;
+      if (oneClickCancel) {
+        oneClickCancel();
+        oneClickCancel = null;
+      }
+      pair.disabled = true;
+      connect.disabled = true;
+      msg.className = '';
+      msg.textContent = 'Checking…';
+      try {
+        await redeem(input.value);
+      } catch (e) {
+        msg.className = 'err';
+        msg.textContent = e.message || String(e);
+      } finally {
+        pair.disabled = false;
+        connect.disabled = false;
+      }
     }
+    pair.addEventListener('click', submit);
+    input.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      // Pairing codes look like hostnames. Keep Enter inside the userscript.
+      event.preventDefault();
+      event.stopPropagation();
+      submit();
+    });
+    input.focus();
+  }
 
-    if (!paired) {
-      const msg = D.createElement('div');
+  function bookmarkText(n) {
+    return n.toLocaleString() + (n === 1 ? ' bookmark' : ' bookmarks');
+  }
 
-      const connectBtn = D.createElement('button');
-      connectBtn.textContent = 'Connect to xitter-dl';
-      connectBtn.type = 'button';
-      connectBtn.style.cssText = 'width:100%;margin-bottom:8px;';
-      connectBtn.addEventListener('click', async () => {
-        connectBtn.disabled = true;
-        msg.className = '';
-        try {
-          await requestOneClickPair((text) => {
-            msg.textContent = text;
-          });
-          refreshPairingHint();
-        } catch (e) {
-          msg.className = 'err';
-          msg.textContent = e.message || String(e);
-        } finally {
-          connectBtn.disabled = false;
-        }
-      });
-      panelEl.appendChild(connectBtn);
+  function savedAgo(timestamp) {
+    const minutes = Math.floor((Date.now() - timestamp) / 60000);
+    if (minutes < 1) return 'just now';
+    if (minutes < 60) return minutes + 'm ago';
+    if (minutes < 1440) return Math.floor(minutes / 60) + 'h ago';
+    return Math.floor(minutes / 1440) + 'd ago';
+  }
 
-      const row = D.createElement('div');
-      row.className = 'row';
-      const input = D.createElement('input');
-      input.placeholder = 'ABCD-2345';
-      input.maxLength = 12;
-      input.autocomplete = 'off';
-      input.spellcheck = false;
-      const button = D.createElement('button');
-      button.textContent = 'Pair';
-      // Explicit, because the default for a <button> is "submit". There is no
-      // form here today, and this is what keeps that from mattering if one ever
-      // ends up in an ancestor.
-      button.type = 'button';
-
-      const submit = async () => {
-        if (oneClickCancel) {
-          oneClickCancel();
-          oneClickCancel = null;
-        }
-        button.disabled = true;
-        msg.className = '';
-        msg.textContent = 'Checking\u2026';
-        try {
-          await redeem(input.value);
-          refreshPairingHint();
-        } catch (e) {
-          msg.className = 'err';
-          msg.textContent = e.message || String(e);
-        } finally {
-          button.disabled = false;
-        }
-      };
-
-      button.addEventListener('click', submit);
-      input.addEventListener('keydown', (e) => {
-        if (e.key !== 'Enter') return;
-        // Stop the event here, and do not let the default action run.
-        //
-        // Reported symptom: entering the code and pressing Enter replaced the
-        // page with `http://<code>/`. The code is hostname-shaped — `M66W-YDPA`
-        // is a perfectly legal hostname — so once the text escaped the input
-        // the browser's URL fixup accepted it and navigated. `preventDefault`
-        // plus stopping propagation (so x.com's own global key handlers never
-        // see it either) is the entire guard.
-        e.preventDefault();
-        e.stopPropagation();
-        submit();
-      });
-
-      row.appendChild(input);
-      row.appendChild(button);
-      panelEl.appendChild(row);
-      panelEl.appendChild(msg);
-      setTimeout(() => input.focus(), 0);
-    } else {
-      const un = D.createElement('button');
-      un.textContent = 'Unpair this browser';
-      un.type = 'button';
-      un.addEventListener('click', () => {
-        store.set('secret', null);
-        setStatus('needs-pairing');
-        refreshPairingHint();
-      });
-      panelEl.appendChild(un);
+  function statusNote(status) {
+    const offline = statusKind === 'app-not-running' && status.tone === 'warn';
+    if (offline || status.tone === 'ok') {
+      const pending = queue.bookmarkCount();
+      if (pending) return bookmarkText(pending) + ' waiting to sync';
+      if (offline && queue.pendingMedia.size) {
+        const n = queue.pendingMedia.size;
+        return n.toLocaleString() + (n === 1 ? ' preview' : ' previews') + ' waiting to sync';
+      }
     }
-
-    const stat = D.createElement('div');
-    stat.className = 'stat';
-    // The path it is reading is part of the report, not an implementation
-    // detail. "Waiting for bookmarks" while you are looking at the bookmarks
-    // timeline means nothing on its own; next to the path the script actually
-    // saw, it says immediately whether the route check is broken or the page
-    // simply is not the one it captures on.
-    stat.textContent =
-      (routeIsActive() ? 'capturing on ' : 'not capturing on ') +
-      (pathname() || 'an unreadable path') +
-      '. ' +
-      session.pages +
-      ' page(s), ' +
-      session.posts +
-      ' post(s), ' +
-      session.thumbs +
-      ' thumbnail(s) this session; ' +
-      queue.size() +
-      ' waiting to send.';
-    panelEl.appendChild(stat);
-
-    // What the hooks saw, which is the only way to tell "the wrapper is not in
-    // the chain" from "the wrapper is in the chain and the matcher is wrong"
-    // without another round trip through the console.
-    const net = D.createElement('div');
-    net.className = 'stat';
-    net.textContent =
-      seen.fetches +
-      ' request(s) through the hooks, ' +
-      seen.matched +
-      ' bookmark operation(s). ' +
-      (seen.lastOp
-        ? 'Last GraphQL op: ' + seen.lastOp + '.'
-        : seen.oddUrl
-        ? 'A GraphQL-looking URL did not parse: ' + seen.oddUrl
-        : 'No GraphQL request has passed through the hooks.');
-    panelEl.appendChild(net);
+    if (status.tone !== 'ok') return status.note || '';
+    if (routeKind() === 'bookmarks' && importedBookmarks) {
+      return bookmarkText(importedBookmarks) + ' imported this session';
+    }
+    const last = store.get('lastBookmarkSavedAt', null);
+    return last ? 'Last bookmark saved ' + savedAgo(last) : 'Ready for new bookmarks';
   }
 
   function render() {
-    if (!ensureUi()) return;
-    const D = pageDoc();
+    if (!ensureUi()) return false;
     try {
-      const dotClass =
-        statusKind === 'ok' ? 'ok' : statusKind === 'needs-pairing' || statusKind === 'app-not-running'
-          ? 'warn'
-          : statusKind === 'error'
-          ? 'bad'
-          : '';
-      pillEl.innerHTML = '';
-      const dot = D.createElement('span');
-      dot.className = 'dot ' + dotClass;
-      const label = D.createElement('span');
-      const updateTag =
-        appScriptVersion && versionIsOlder(CFG.scriptVersion, appScriptVersion)
-          ? ' \u00b7 update'
-          : '';
-      label.textContent =
-        statusText + (queue.size() ? ' \u00b7 ' + queue.size() + ' queued' : '') + updateTag;
-      pillEl.appendChild(dot);
-      pillEl.appendChild(label);
-      if (panelEl && !panelEl.hidden) refreshPairingHint();
-    } catch (_) {}
+      const status = captureStatus();
+      const outdated = versionIsOlder(CFG.scriptVersion, appScriptVersion);
+      const summary = ['xitter-dl', status.label];
+      if (outdated) summary.push('Update available');
+      const description = summary.join(' · ');
+      ui.dot.className = 'dot ' + (status.tone || '');
+      ui.pill.setAttribute('aria-label', description);
+      ui.tooltip.textContent = description;
+      if (ui.panel.hidden) return true;
+
+      ui.stateDot.className = ui.dot.className;
+      if (ui.label.textContent !== status.label) ui.label.textContent = status.label;
+      const note = statusNote(status);
+      if (ui.note.textContent !== note) ui.note.textContent = note;
+      ui.update.textContent = outdated
+        ? 'Userscript ' + appScriptVersion + ' is available. Choose Update userscript in xitter-dl.'
+        : '';
+      // Preserve the pairing input and options while status changes.
+      const paired = !!store.get('secret', null);
+      if (ui.paired !== paired) {
+        if (paired && ui.paired === false) ui.pill.focus();
+        ui.paired = paired;
+        ui.unpair.hidden = !paired;
+        ui.pairing.textContent = '';
+        if (!paired) buildPairingForm(ui.pairing);
+      }
+    } catch (e) {
+      loudly('could not refresh the capture menu', e);
+    }
+    return true;
   }
 
   // ── start ──────────────────────────────────────────────────────────────────
@@ -2134,11 +3014,11 @@
       if (!canHook) {
         // The reason capture is off matters more than the pairing state, so
         // this case sets the error rather than falling through to it.
-        setStatus('error', { error: 'firefox: cannot patch fetch safely' });
+        setStatus('error');
       } else if (wanted) {
         installHooks();
         const hasSecret = !!store.get('secret', null);
-        setStatus(hasSecret ? 'app-not-running' : 'needs-pairing');
+        setStatus(hasSecret ? 'checking' : 'needs-pairing');
         if (hasSecret) void checkBridgeStatus();
       } else {
         log.info('hooks off by choice');
@@ -2172,12 +3052,12 @@
    * question is whether `<body>` exists yet and a short poll answers it.
    */
   function attachUi() {
-    if (ensureUi()) return;
+    if (render()) return;
 
     let tries = 0;
     const timer = setInterval(function () {
       tries += 1;
-      if (ensureUi()) {
+      if (render()) {
         clearInterval(timer);
       } else if (tries >= 40) {
         clearInterval(timer);
@@ -2192,7 +3072,7 @@
       try {
         D.removeEventListener('DOMContentLoaded', onReady);
       } catch (_) {}
-      if (ensureUi()) clearInterval(timer);
+      if (render()) clearInterval(timer);
     };
 
     // No options dictionary here, deliberately. Firefox reads `capture` off it

@@ -34,6 +34,14 @@ node_modules
 *.sqlite-shm
 /data
 /exports
+/media/
+bridge.json
+classify.log
+
+# Local credentials for development
+.env
+.env.*
+!.env.example
 
 # OS / editor
 .DS_Store

@@ -33,6 +33,7 @@
     onOpenArticle?: (post: PostView, target: TweetModel, isQuoted: boolean) => void;
     onOpenMedia?: (items: LightboxItem[], index: number) => void;
     onTag?: (post: PostView) => void;
+    onRemoveBookmark?: (post: PostView) => void;
     onRemoveTag?: (post: PostView, categoryId: string) => void;
     onDragHandleDown?: (event: PointerEvent, post: PostView) => void;
   }
@@ -45,6 +46,7 @@
     onOpenArticle,
     onOpenMedia,
     onTag,
+    onRemoveBookmark,
     onRemoveTag,
     onDragHandleDown,
   }: Props = $props();
@@ -263,6 +265,7 @@
       filedCount={filings.length}
       {onOpenLink}
       onTag={onTag ? () => onTag(post) : undefined}
+      onRemoveBookmark={onRemoveBookmark ? () => onRemoveBookmark(post) : undefined}
     />
   </div>
 </article>
@@ -276,10 +279,6 @@
     /* X sets the cursor to pointer on a whole row in a list, because the row
        is a link. In the detail pane it is already open, so it is not. */
     cursor: default;
-    transition:
-      transform 200ms cubic-bezier(0.2, 0.9, 0.3, 1),
-      opacity 180ms ease,
-      filter 180ms ease;
   }
 
   .tweet.timeline:hover {
@@ -292,8 +291,17 @@
 
   .tweet.dragging {
     opacity: 0.22;
-    transform: scale(0.982);
-    filter: saturate(0.35);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .tweet {
+      transition: transform 200ms cubic-bezier(.2, .9, .3, 1), opacity 180ms ease, filter 180ms ease;
+    }
+
+    .tweet.dragging {
+      transform: scale(.982);
+      filter: saturate(.35);
+    }
   }
 
   .gutter {
@@ -306,6 +314,7 @@
 
   .gutter.draggable {
     cursor: grab;
+    touch-action: none;
   }
 
   .drag-grip {

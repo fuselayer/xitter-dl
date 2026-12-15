@@ -149,7 +149,7 @@
       <button
         class="tab"
         class:on={active === cat.id}
-        class:drop-hover={draggingPost?.hoverId === cat.id}
+        class:drop-hover={draggingPost?.overTab && draggingPost.hoverId === cat.id}
         class:drop-flash={flashCat === cat.id}
         data-drop-category={cat.id}
         data-drop-category-label={cat.label}
@@ -165,7 +165,7 @@
       <button
         class="tab"
         class:on={true}
-        class:drop-hover={draggingPost?.hoverId === nested.id}
+        class:drop-hover={draggingPost?.overTab && draggingPost.hoverId === nested.id}
         class:drop-flash={flashCat === nested.id}
         data-drop-category={nested.id}
         data-drop-category-label={nested.label}
@@ -236,9 +236,7 @@
     white-space: nowrap;
     cursor: pointer;
     flex: none;
-    transition:
-      color 130ms ease,
-      transform 160ms cubic-bezier(0.22, 1.35, 0.36, 1);
+    transition: color 100ms ease-out;
   }
 
   .tab:hover {
@@ -252,24 +250,12 @@
 
   .tab.drop-hover {
     color: var(--accent);
-    transform: translateY(-1px) scale(1.06);
+    box-shadow: inset 0 -2px var(--accent);
   }
 
   .tab.drop-flash {
     color: var(--repost);
-    animation: tab-catch 360ms cubic-bezier(0.22, 1.4, 0.36, 1);
-  }
-
-  @keyframes tab-catch {
-    0% {
-      transform: scale(1.08);
-    }
-    45% {
-      transform: scale(0.96);
-    }
-    100% {
-      transform: scale(1);
-    }
+    box-shadow: inset 0 -2px var(--repost);
   }
 
   /* X's indicator: a short rounded bar under the word, not a full-width rule. */
