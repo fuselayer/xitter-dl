@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         xitter-dl capture
 // @namespace    https://github.com/example/xitter-dl
-// @version      0.5.5
+// @version      0.5.6
 // @description  Files away the bookmarks X already sent your browser, pictures included. No API.
 // @author       xitter-dl
 // @match        https://x.com/*
@@ -66,7 +66,7 @@
   // ── configuration ──────────────────────────────────────────────────────────
 
   const CFG = {
-    scriptVersion: '0.5.5',
+    scriptVersion: '0.5.6',
     wireVersion: 1,
 
     // Matched on the operation NAME, never on the rotating doc_id hash. This
@@ -2415,6 +2415,129 @@
     return sync;
   }
 
+  function smoothStep(lo, hi, value) {
+    const t = Math.max(0, Math.min(1, (value - lo) / (hi - lo)));
+    return t * t * (3 - 2 * t);
+  }
+
+  // Trace one continuous silhouette from the fixed lower-right corner.
+  // The leading edge swells, briefly pulls a neck behind it, then settles
+  // into the same round rectangle the panel uses at rest.
+  function liquidOutline(progress, size, width, height, radius, clearance) {
+    const reach = smoothStep(0, .62, progress);
+    const stretch = smoothStep(.02, .28, progress) * (1 - smoothStep(.28, .59, progress));
+    const settle = smoothStep(.48, .65, progress) * (1 - smoothStep(.65, 1, progress));
+    const w = size + (width - size) * reach + Math.min(clearance, 8) * settle;
+    const h = size + (height - size) * smoothStep(.12, .68, progress) + 5 * stretch + 2 * settle;
+    const r = Math.min(h / 2 - 1, radius + (20 - radius) * reach + 12 * stretch) - .5;
+    const left = .5, right = w - .5, bottom = .5, top = h - .5;
+    const a = left + r, b = right - r;
+    const neck = a + (b - a) * (.5 - .13 * stretch);
+    const depth = Math.min(21, h * .32) * stretch;
+    const low = bottom + depth, high = top - depth;
+    // Horizontal tangents at the waist keep the two lobes joined smoothly.
+    return [
+      'M', a, bottom,
+      'C', a + (neck - a) * .54, bottom, neck - (neck - a) * .44, low, neck, low,
+      'C', neck + (b - neck) * .37, low, b - (b - neck) * .56, bottom, b, bottom,
+      'A', r, r, 0, 0, 1, right, bottom + r,
+      'V', top - r, 'A', r, r, 0, 0, 1, b, top,
+      'C', b - (b - neck) * .56, top, neck + (b - neck) * .37, high, neck, high,
+      'C', neck - (neck - a) * .44, high, a + (neck - a) * .54, top, a, top,
+      'A', r, r, 0, 0, 1, left, top - r,
+      'V', bottom + r, 'A', r, r, 0, 0, 1, a, bottom, 'Z',
+    ].join(' ');
+  }
+
+  function liquidMenu(D, dock, pill, panel, dot, stateDot, onClosed) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const surface = D.createElementNS(ns, 'svg');
+    surface.setAttribute('class', 'liquid');
+    surface.setAttribute('aria-hidden', 'true');
+    const path = D.createElementNS(ns, 'path');
+    path.setAttribute('transform', 'scale(-1 -1)');
+    surface.appendChild(path);
+    dock.appendChild(surface);
+
+    let frame = 0;
+    let progress = 0;
+    let opening = false;
+    let last = 0;
+    let geometry;
+    let startX, startY, endX, endY;
+    function measure() {
+      const size = pill.offsetWidth;
+      const width = panel.offsetWidth;
+      const height = panel.offsetHeight;
+      const radius = parseFloat(D.defaultView.getComputedStyle(pill).borderRadius);
+      const box = panel.getBoundingClientRect();
+      geometry = [size, width, height, radius, Math.max(0, box.left - 4)];
+      // Measure the two status positions relative to the same bottom-right
+      // corner. No layout reads are needed while drawing the moving dot.
+      const dest = stateDot.getBoundingClientRect();
+      startX = pill.clientLeft + dot.offsetLeft + dot.offsetWidth / 2 - size;
+      startY = pill.clientTop + dot.offsetTop + dot.offsetHeight / 2 - size;
+      endX = dest.left + dest.width / 2 - box.right;
+      endY = dest.top + dest.height / 2 - box.bottom;
+    }
+    function finish() {
+      frame = 0;
+      progress = opening ? 1 : 0;
+      dock.removeAttribute('data-flow');
+      pill.style.cssText = '';
+      panel.style.opacity = panel.style.transform = '';
+      dot.style.opacity = dot.style.transform = '';
+      if (!opening) {
+        panel.hidden = true;
+        onClosed();
+      }
+    }
+    function draw(now) {
+      const delta = Math.max(0, now - last);
+      last = now;
+      // Reversing uses the current outline, even on a second click mid-lift.
+      progress += delta * (opening ? 1 / 410 : -1 / 275);
+      if (opening ? progress >= 1 : progress <= 0) return finish();
+      path.setAttribute('d', liquidOutline(progress, ...geometry));
+      const lift = smoothStep(0, .65, progress);
+      pill.style.cssText = '--lifted:' + lift + ';--pull:' + Math.sin(Math.PI * lift);
+      const reveal = smoothStep(.50, .78, progress);
+      panel.style.opacity = String(reveal);
+      panel.style.transform = 'translateX(' + (1 - reveal) * 10 + 'px)';
+      // Skim under the quill, then flow through the neck before the text
+      // arrives. A scrolled-out header has no visible landing point.
+      const travel = smoothStep(.17, .64, progress);
+      const dx = (endX - startX) * travel;
+      const dy = (-28 - startY) * smoothStep(.24, .40, progress)
+        + (endY + 28) * smoothStep(.38, .65, progress);
+      const scale = 1 - .25 * travel;
+      const pull = .52 * Math.sin(Math.PI * travel);
+      dot.style.opacity = endY < -geometry[2] + 4 ? String(1 - travel) : '1';
+      dot.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(' +
+        (scale + pull) + ',' + (scale - pull * .32) + ')';
+      frame = requestAnimationFrame(draw);
+    }
+    return {
+      set(open) {
+        opening = open;
+        if (frame) cancelAnimationFrame(frame);
+        panel.inert = !open;
+        if (typeof requestAnimationFrame !== 'function' || !pill.offsetWidth ||
+            D.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          finish();
+          return;
+        }
+        dock.setAttribute('data-flow', '');
+        measure();
+        last = performance.now();
+        draw(last);
+      },
+      resize() {
+        if (frame) measure();
+      },
+    };
+  }
+
   function ensureUi() {
     if (ui && ui.pill.isConnected) return true;
     const parent = host();
@@ -2442,6 +2565,9 @@
           --hover: #16181c;
           --accent: #1d9bf0;
           --ease: cubic-bezier(.2, .7, .2, 1);
+          --shadow: 0 0 12px rgb(128 128 128 / 30%);
+          --room: max(var(--size), 100dvh - var(--base) - 8px);
+          --lift: min(0px, (var(--size) - min(72px, var(--room))) / 2);
           position: fixed;
           right: var(--edge);
           bottom: var(--base);
@@ -2486,7 +2612,11 @@
         }
         button:disabled { opacity: .55; cursor: default; }
         .pill {
+          --mark: 28px;
+          --large: 34px;
+          --growth: .2143;
           position: relative;
+          z-index: 2;
           display: grid;
           place-items: center;
           width: var(--size);
@@ -2494,10 +2624,48 @@
           border-radius: 16px;
           border: 1px solid var(--border);
           background: var(--surface);
-          box-shadow: 0 0 12px rgb(128 128 128 / 30%);
+          box-shadow: var(--shadow);
+          transition: none;
         }
-        .pill:hover, .pill[aria-expanded="true"] { background: var(--hover); }
-        .pill svg { display: block; width: 28px; height: 28px; }
+        .pill:hover { background: var(--hover); }
+        .pill svg {
+          display: block;
+          width: var(--mark);
+          height: var(--mark);
+        }
+        .pill[aria-expanded="true"] svg {
+          width: var(--large);
+          height: var(--large);
+          transform: translate(-4px, var(--lift));
+        }
+        .dock[data-flow] .pill svg {
+          width: var(--mark);
+          height: var(--mark);
+          transform: translate(calc(-4px * var(--lifted)), calc(var(--lift) * var(--lifted)))
+            rotate(calc(-7deg * var(--pull)))
+            scale(calc(1 + var(--growth) * var(--lifted) + .08 * var(--pull)));
+        }
+        .pill[aria-expanded="true"], .dock[data-flow] .pill, .dock[data-flow] .panel {
+          background: transparent;
+          border-color: transparent;
+          box-shadow: none;
+        }
+        .liquid {
+          display: none;
+          position: absolute;
+          left: 100%;
+          top: 100%;
+          width: 1px;
+          height: 1px;
+          overflow: visible;
+          pointer-events: none;
+        }
+        .liquid path {
+          fill: var(--surface);
+          stroke: var(--border);
+          filter: drop-shadow(0 0 6px rgb(128 128 128 / 30%));
+        }
+        .dock[data-flow] .liquid { display: block; }
         .dot {
           display: inline-block;
           width: 8px;
@@ -2512,6 +2680,7 @@
           right: 5px;
           box-shadow: 0 0 0 2px var(--surface);
         }
+        .pill[aria-expanded="true"] .dot, .dock[data-flow] .state .dot { opacity: 0; }
         .dot.ok { background: #00c587; }
         .dot.warn { background: #ffbf47; }
         .dot.unpaired { background: var(--surface); border: 2px solid #ffbf47; }
@@ -2532,35 +2701,28 @@
           opacity: 0;
           transition: opacity 120ms var(--ease);
         }
-        .pill[aria-expanded="false"]:is(:hover, :focus-visible) + .tooltip {
+        .dock:not([data-flow]) .pill[aria-expanded="false"]:is(:hover, :focus-visible) + .tooltip {
           visibility: visible;
           opacity: 1;
           transition-delay: 240ms;
         }
         .panel {
           position: absolute;
+          z-index: 1;
           right: 0;
-          bottom: calc(100% + 8px);
-          width: min(240px, 100vw - var(--edge) - 12px);
-          max-height: calc(100dvh - var(--base) - var(--size) - 20px);
+          bottom: 0;
+          width: min(280px, 100vw - var(--edge) - 8px);
+          min-height: min(72px, var(--room));
+          max-height: var(--room);
           overflow: auto;
           overscroll-behavior: contain;
           overflow-wrap: anywhere;
           scrollbar-width: thin;
-          padding: 8px 12px 12px;
-          border-radius: 16px;
+          padding: 10px calc(var(--size) + 8px) 12px 16px;
+          border-radius: 20px;
           background: var(--surface);
           border: 1px solid var(--border);
-          box-shadow: 0 8px 32px rgb(0 0 0 / .18);
-          animation: reveal 160ms var(--ease);
-        }
-        .dock[data-side] .panel {
-          right: calc(100% + 10px);
-          top: 0;
-          bottom: auto;
-          width: min(240px, 100vw - var(--edge) - var(--size) - 18px);
-          max-height: calc(100dvh - 16px);
-          translate: 0 clamp(calc(var(--base) + var(--size) + 8px - 100dvh), calc(var(--size) - 100%), 0px);
+          box-shadow: var(--shadow);
         }
         .header, .state, .row {
           display: flex;
@@ -2614,11 +2776,12 @@
           color: var(--accent);
           background: rgb(29 155 240 / 10%);
         }
-        .options { border-top: 1px solid var(--border); margin: 10px -12px -8px; padding-top: 4px; }
+        .options { border-top: 1px solid var(--border); margin: 10px -4px -6px -10px; padding-top: 4px; }
         .options button {
           display: block;
           width: 100%;
-          padding: 7px 12px;
+          padding: 7px 10px;
+          border-radius: 10px;
           text-align: left;
           font-weight: 600;
         }
@@ -2626,17 +2789,11 @@
         .unpair { color: #f4212e; }
         @media (max-width: 480px) {
           .dock { --edge: 16px; --base: 72px; --size: 44px; }
-          .pill { border-radius: 12px; }
-          .pill svg { width: 24px; height: 24px; }
+          .pill { border-radius: 12px; --mark: 24px; --large: 30px; --growth: .25; }
           .pill .dot { right: 3px; bottom: 3px; }
         }
-        @keyframes reveal {
-          from { opacity: 0; transform: translateY(4px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
         @media (prefers-reduced-motion: reduce) {
-          .panel { animation: none; }
-          button, .tooltip { transition: none; }
+          button, .tooltip, .pill svg { transition: none; }
         }
       `;
 
@@ -2681,24 +2838,27 @@
       options.hidden = true;
       const copy = append(options, 'button', 'copy', 'Copy diagnostics');
       const unpair = append(options, 'button', 'unpair', 'Unpair browser');
+      const motion = liquidMenu(D, dock, pill, panel, dot, stateDot, () => setOptions(false));
       ui = {
         pill, dot, tooltip, panel, stateDot, label, note, update, pairing,
-        unpair, paired: null,
+        unpair, motion, paired: null,
       };
 
       function setOptions(open) {
         options.hidden = !open;
         more.setAttribute('aria-expanded', String(open));
         copy.textContent = 'Copy diagnostics';
+        motion.resize();
       }
       let refreshTimer;
       function dismissOutside(event) {
         if (event.target !== wrap) setOpen(false);
       }
       function setOpen(open) {
-        panel.hidden = !open;
         pill.setAttribute('aria-expanded', String(open));
         if (open) {
+          panel.hidden = false;
+          panel.inert = false;
           matchSurface();
           render();
           D.addEventListener('pointerdown', dismissOutside, true);
@@ -2707,12 +2867,12 @@
         } else {
           D.removeEventListener('pointerdown', dismissOutside, true);
           clearInterval(refreshTimer);
-          setOptions(false);
         }
+        motion.set(open);
       }
-      pill.addEventListener('click', () => setOpen(panel.hidden));
+      pill.addEventListener('click', () => setOpen(pill.getAttribute('aria-expanded') !== 'true'));
       shadow.addEventListener('keydown', (event) => {
-        if (event.key !== 'Escape' || panel.hidden) return;
+        if (event.key !== 'Escape' || pill.getAttribute('aria-expanded') !== 'true') return;
         event.preventDefault();
         event.stopPropagation();
         if (!options.hidden) {
@@ -2874,6 +3034,7 @@
         ui.pairing.textContent = '';
         if (!paired) buildPairingForm(ui.pairing);
       }
+      ui.motion.resize();
     } catch (e) {
       loudly('could not refresh the capture menu', e);
     }

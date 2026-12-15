@@ -125,7 +125,7 @@ const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/130.0
  * @param {boolean} o.exported   Whether `exportFunction` exists, as on Firefox.
  * @param {object}  o.stored     GM storage, e.g. { hookNetwork: false }.
  */
-function boot({ firefox = false, exported = false, stored = {}, path = '/i/bookmarks', noBody = false, request = () => {}, setupDom } = {}) {
+function boot({ firefox = false, exported = false, stored = {}, path = '/i/bookmarks', noBody = false, request = () => {}, setupDom, clock } = {}) {
   const dom = makeDom();
   setupDom?.(dom);
   if (noBody) dom.doc.body = null;
@@ -175,6 +175,7 @@ function boot({ firefox = false, exported = false, stored = {}, path = '/i/bookm
   const targets = [];
   const ctx = vm.createContext({
     unsafeWindow: win,
+    ...clock,
     navigator: win.navigator,
     // The sandbox a userscript actually runs in has `location` and `document`
     // as globals, so the harness has to as well. Leaving `location` out made
@@ -358,6 +359,67 @@ test('clicking the pill opens a panel with a pairing code input', () => {
   assert.equal(pill.getAttribute('aria-expanded'), 'false');
   assert.equal(panel.hidden, true);
   assert.ok(pill.focused);
+});
+
+test('the feather reverses from the current outline and rests without an animation loop', () => {
+  let now = 0, seq = 0, reduced = false;
+  const frames = new Map();
+  const tick = ms => {
+    now += ms;
+    const batch = [...frames.values()];
+    frames.clear();
+    for (const callback of batch) callback(now);
+  };
+  const { anchor } = boot({
+    clock: {
+      performance: { now: () => now },
+      requestAnimationFrame(fn) { frames.set(++seq, fn); return seq; },
+      cancelAnimationFrame(id) { frames.delete(id); },
+    },
+    setupDom({ doc }) {
+      doc.defaultView = {
+        matchMedia: () => ({ matches: reduced }),
+        getComputedStyle: () => ({ borderRadius: '16px', backgroundColor: 'rgb(0, 0, 0)' }),
+      };
+    },
+  });
+  const get = cls => findAll(anchor, el => el.className === cls)[0];
+  const pill = get('pill'), panel = get('panel');
+  const click = pill.listeners.click[0];
+  Object.assign(pill, { offsetWidth: 56, clientLeft: 1, clientTop: 1 });
+  Object.assign(findAll(pill, el => el.tagName === 'SPAN')[0],
+    { offsetLeft: 41, offsetTop: 41, offsetWidth: 8, offsetHeight: 8 });
+  Object.assign(panel, { offsetWidth: 280, offsetHeight: 160,
+    getBoundingClientRect: () => ({ left: 100, right: 380, bottom: 320 }) });
+  get('state').childNodes[0].getBoundingClientRect = () => ({ left: 190, top: 182, width: 6, height: 6 });
+  const path = findAll(anchor, el => el.getAttribute('class') === 'liquid')[0].childNodes[0];
+  click();
+  const start = path.getAttribute('d');
+  tick(135);
+  const neck = path.getAttribute('d');
+  assert.notEqual(neck, start);
+  assert.doesNotMatch(neck, /NaN|Infinity/);
+  click();
+  assert.equal(path.getAttribute('d'), neck);
+  assert.equal(panel.inert, true);
+  assert.equal(frames.size, 1);
+  tick(40);
+  click();
+  tick(500);
+  assert.equal(frames.size, 0);
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.inert, false);
+  assert.equal(get('dock').getAttribute('data-flow'), null);
+  click();
+  tick(300);
+  assert.equal(panel.hidden, true);
+  assert.equal(frames.size, 0);
+  reduced = true;
+  click();
+  assert.equal(panel.hidden, false);
+  click();
+  assert.equal(panel.hidden, true);
+  assert.equal(frames.size, 0);
 });
 
 test('a saved pairing reports offline until the desktop responds, then shows available updates', async () => {
