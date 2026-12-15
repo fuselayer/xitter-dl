@@ -21,6 +21,7 @@
   import TweetCard from './TweetCard.svelte';
   import TweetArticle from './TweetArticle.svelte';
   import ActionBar from './ActionBar.svelte';
+  import PostTools from './PostTools.svelte';
   import Icon from './Icon.svelte';
   import { formatDetailTimestamp, formatShortTimestamp, formatObservedSave } from './format';
   import { clockNow } from './clock.svelte';
@@ -109,11 +110,12 @@
     <header class="byline">
       <a
         class="name"
+        title={`${t.author.name} @${t.author.handle}`}
         href="https://x.com/{t.author.handle}"
         onclick={(e) => { e.preventDefault(); onOpenLink?.(`https://x.com/${t.author.handle}`); }}
       >{t.author.name}</a>
       <Verified verified={t.author.verified} blue={t.author.blueVerified} />
-      <span class="handle">@{t.author.handle}</span>
+      <span class="handle username">@{t.author.handle}</span>
       {#if t.createdAt}
         <span class="handle dot-sep"></span>
         {#if variant === 'detail'}
@@ -126,6 +128,13 @@
           </time>
         {/if}
       {/if}
+      <PostTools
+        id={t.id}
+        handle={t.author.handle}
+        filedCount={filings.length}
+        {onOpenLink}
+        onTag={onTag ? () => onTag(post) : undefined}
+      />
     </header>
 
     <TweetText
@@ -174,7 +183,7 @@
             blue={t.quoted.author.blueVerified}
             size={15}
           />
-          <span class="handle">@{t.quoted.author.handle}</span>
+          <span class="handle username">@{t.quoted.author.handle}</span>
           {#if t.quoted.createdAt}
             <span class="handle dot-sep"></span>
             <span class="handle">{formatShortTimestamp(t.quoted.createdAt, clockNow())}</span>
@@ -260,11 +269,6 @@
     -->
     <ActionBar
       metrics={t.metrics}
-      handle={t.author.handle}
-      id={t.id}
-      filedCount={filings.length}
-      {onOpenLink}
-      onTag={onTag ? () => onTag(post) : undefined}
       onRemoveBookmark={onRemoveBookmark ? () => onRemoveBookmark(post) : undefined}
     />
   </div>
@@ -337,6 +341,7 @@
   .content {
     flex: 1;
     min-width: 0;
+    container-type: inline-size;
   }
 
   .byline {
@@ -358,6 +363,17 @@
     color: var(--text-primary);
     text-decoration: none;
     white-space: nowrap;
+  }
+
+  .name, .username {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .username { flex-shrink: 2; }
+
+  @container (max-width: 320px) {
+    .username { display: none; }
   }
 
   .name:hover {

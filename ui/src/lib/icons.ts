@@ -1,15 +1,4 @@
-/**
- * X's icons, transcribed.
- *
- * These are X's own 24×24 path data, not lookalikes drawn from memory. An icon
- * that is *nearly* right is more jarring than an obviously different one,
- * because the eye catches the wrong stroke weight immediately — so the only
- * useful thing to do here was copy them exactly.
- *
- * All are outline icons at 24×24, designed to be rendered at 18.75px, which is
- * X's action-bar size (1.25em of a 15px base).
- */
-
+/** Filled paths on a 24px grid. Tweet actions render at 18.75px. */
 export const ICONS = {
   /** Timeline reply bubble. */
   reply:
@@ -32,19 +21,27 @@ export const ICONS = {
   bookmarkFilled:
     'M4 4.5C4 3.12 5.119 2 6.5 2h11C18.881 2 20 3.12 20 4.5v18.44l-8-5.71-8 5.71V4.5z',
 
-  /** Upload arrow — X's share glyph. Reused for "copy link". */
-  share:
-    'M12 2.59l5.7 5.7-1.41 1.42L13 6.41V16h-2V6.41l-3.3 3.3-1.41-1.42L12 2.59zM21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z',
+  link:
+    'M10.6 5.4l2.2-2.2a5.66 5.66 0 0 1 8 8l-2.2 2.2-1.42-1.42 2.2-2.2a3.65 3.65 0 0 0-5.16-5.16l-2.2 2.2zM5.4 10.6 6.82 12l-2.2 2.2a3.65 3.65 0 0 0 5.16 5.16l2.2-2.2 1.42 1.42-2.2 2.2a5.66 5.66 0 0 1-8-8zM7.05 15.54l8.49-8.49 1.41 1.41-8.49 8.49z',
+  check: 'M3.3 12.5 4.8 11l4.4 4.4L19.4 5.2l1.5 1.5L9.2 18.4z',
+
+  browser:
+    'M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm0 2v3h16V5zm0 5v9h16v-9z',
+  importFile:
+    'M11 2h2v11l4-4 1.4 1.4L12 16.8l-6.4-6.4L7 9l4 4zM3 15h2v4h14v-4h2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  settings:
+    'M9 2h6l.7 2.54a8.5 8.5 0 0 1 1.95 1.14l2.55-.67 3 5.2-1.9 1.9v1.8l1.9 1.9-3 5.2-2.55-.68a8.5 8.5 0 0 1-1.95 1.14L15 24H9l-.7-2.53a8.5 8.5 0 0 1-1.95-1.14l-2.55.68-3-5.2 1.9-1.9v-1.8L.8 10.2l3-5.2 2.55.67A8.5 8.5 0 0 1 8.3 4.54L9 2zm1.5 2-.56 2.1a7.4 7.4 0 0 0-3.03 1.77l-2.14-.56-1.46 2.54 1.53 1.54a9.6 9.6 0 0 0 0 3.22l-1.53 1.54 1.46 2.54 2.14-.56a7.4 7.4 0 0 0 3.03 1.77l.56 2.1h3l.56-2.1a7.4 7.4 0 0 0 3.03-1.77l2.14.56 1.46-2.54-1.53-1.54a9.6 9.6 0 0 0 0-3.22l1.53-1.54-1.46-2.54-2.14.56a7.4 7.4 0 0 0-3.03-1.77L13.5 4zM8 13a4 4 0 1 1 8 0 4 4 0 1 1-8 0zm2 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0z',
+  theme:
+    'M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 1 0 0 16z',
+  library:
+    'M2.5 3h2v18h-2zM7.5 3h2v18h-2zM12.5 4l5-1.35 4.65 17.36-5 1.34zm2.27 1.27 3.7 13.82 1.42-.38-3.7-13.82z',
+  keyboard:
+    'M3 4h18a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm0 2v12h18V6zm2 2h2v2H5zm4 0h2v2H9zm4 0h2v2h-2zm4 0h2v2h-2zM5 11h2v2H5zm4 0h2v2H9zm4 0h2v2h-2zm4 0h2v2h-2zM8 14.5h8v1.8H8z',
 
   /** The scalloped verified check. Filled, unlike the others. */
   verified:
     'M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91c-1.31.67-2.2 1.91-2.2 3.34s.89 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34zm-11.71 4.2L6.8 12.46l1.41-1.42 2.26 2.26 4.8-5.23 1.47 1.36-6.2 6.77z',
 
-  /**
-   * Open-in-new. X does not have this in the action bar; it is here because
-   * "Open on X" is one of the two actions we can actually honour, and it needs
-   * a glyph that does not imply we are posting anything.
-   */
   externalLink:
     'M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7zM19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7z',
 

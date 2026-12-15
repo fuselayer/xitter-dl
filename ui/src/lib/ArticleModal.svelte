@@ -581,8 +581,8 @@
 
   .prose blockquote {
     margin: 16px 0;
-    padding: 4px 0 4px 16px;
-    border-left: 3px solid var(--accent);
+    padding: 4px 16px;
+    font-style: italic;
     color: var(--text-secondary);
   }
 

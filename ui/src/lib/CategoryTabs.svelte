@@ -250,12 +250,10 @@
 
   .tab.drop-hover {
     color: var(--accent);
-    box-shadow: inset 0 -2px var(--accent);
   }
 
   .tab.drop-flash {
     color: var(--repost);
-    box-shadow: inset 0 -2px var(--repost);
   }
 
   /* X's indicator: a short rounded bar under the word, not a full-width rule. */

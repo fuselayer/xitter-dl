@@ -17,12 +17,12 @@ cargo build --locked --release -p xitter-dl-app --features custom-protocol
 .\scripts\install-windows.ps1
 ```
 
-Launch **xitter-dl** from the Start menu. To update, close the app, run `git pull --ff-only`, then repeat the commands starting with `pnpm`. If the app offers **Update userscript**, install it and reload X.
+Launch **xitter-dl** from the Start menu. To update, close the app, run `git pull --ff-only`, then repeat the commands starting with `pnpm`. If you see **Update available**, expand it, choose **Update userscript**, and reload X.
 
 ## Connect your browser
 
 1. Install Tampermonkey or Violentmonkey in Firefox or Chrome.
-2. In xitter-dl, choose **Install userscript**. Confirm the installation in your browser and reload any open X tabs.
+2. In xitter-dl, expand **Connect browser** and choose **Install userscript**. Confirm the installation in your browser and reload any open X tabs.
 3. On X, open the [feather menu](docs/images/feather.gif) in the lower right. Choose **Connect to xitter-dl**, then click **Approve** in the desktop app.
 4. Bookmark a post as usual. To import older saves, scroll through [Bookmarks](https://x.com/i/bookmarks). Open a saved article on X to capture its full text.
 
@@ -36,9 +36,12 @@ Already have a captured response? Choose **Import JSON** in the desktop app and 
 | --- | --- |
 | Search | Press `/` and type a few words. Use `"night train"` for an exact phrase. Press `Esc` to clear. |
 | Search outside a folder | Choose **Search all**. |
-| File a post | Drag its avatar onto a folder or tab. Hold `Shift` to move it out of the current folder. |
+| File a post | Drag its avatar onto a folder or tab. **Folders** opens as you drag. Hold `Shift` to move it out of the current folder. |
 | Choose several folders | `Ctrl`-click the post or click its folder icon. |
+| Copy a link | Click the chain icon at the top right of the post. The arrow beside it opens X. |
 | Remove a local bookmark | Click the blue ribbon and confirm. The app keeps the link so later imports skip it. |
+
+Reading a post here leaves its view count unchanged. A later capture from X can refresh the count.
 
 ## Storage and privacy
 

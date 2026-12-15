@@ -346,7 +346,6 @@
     width: 100%;
     padding: 8px 10px;
     border: 0;
-    border-left: 4px solid transparent;
     border-radius: 6px;
     background: transparent;
     color: var(--text-primary);
@@ -361,7 +360,6 @@
   }
 
   .option.current {
-    border-left-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 8%, transparent);
   }
 

@@ -20,6 +20,7 @@
    */
 
   import { onMount } from 'svelte';
+  import RailSection from './RailSection.svelte';
   import * as api from './api';
 
   /** A counter the app bumps to ask for the code from elsewhere in the window. */
@@ -28,6 +29,7 @@
   let info = $state<api.PairingInfo | null>(null);
   let error = $state<string | null>(null);
   let secondsLeft = $state(0);
+  let expanded = $state(false);
   let showCode = $state(false);
   let codeCopied = $state(false);
   let codeTtl = $state(1);
@@ -47,6 +49,13 @@
     info?.lastCaptureAt != null && now - info.lastCaptureAt < ACTIVE_WINDOW,
   );
   const paired = $derived(info?.paired ?? false);
+  const title = $derived.by(() => {
+    if (error || info?.port === 0) return 'Connection error';
+    if (info?.pendingPair) return 'Pair browser';
+    if (info?.scriptUpdateAvailable) return 'Update available';
+    if (active) return 'Connected';
+    return paired ? 'Browser idle' : 'Connect browser';
+  });
   const scriptUpToDate = $derived(!!info?.scriptVersion && !info.scriptUpdateAvailable);
   const ttlPct = $derived(
     codeTtl > 0 ? Math.max(0, Math.min(100, (secondsLeft / codeTtl) * 100)) : 0,
@@ -63,6 +72,7 @@
   }
 
   function apply(next: api.PairingInfo) {
+    if (next.pendingPair && info?.pendingPair?.id !== next.pendingPair.id) expanded = true;
     info = next;
     secondsLeft = next.secondsRemaining;
     codeTtl = Math.max(next.secondsRemaining, 1);
@@ -154,6 +164,7 @@
 
   let opening = false;
   async function openCode() {
+    expanded = true;
     if (opening) return;
     opening = true;
     showCode = true;
@@ -175,6 +186,11 @@
     seenSignal = openSignal;
     void openCode();
   });
+
+  function collapse() {
+    confirmUnpair = false;
+    if (showCode) void closeCode();
+  }
 
   async function closeCode() {
     showCode = false;
@@ -259,122 +275,119 @@
   }
 </script>
 
-<section class="conn">
-  {#if error}
-    <p class="bad">{error}</p>
-  {/if}
-
-  {#if info && info.port === 0}
-    <p class="bad">The capture receiver is not running — no browser can connect.</p>
-  {:else if !info}
-    <p class="meta">Asking the backend…</p>
-  {:else}
-    {#if active}
-      <p class="state ok">
-        <span class="dot ok"></span>
-        Connected
-      </p>
-      <p class="meta">
-        {#if info.scriptVersion}
-          Userscript {info.scriptVersion}{scriptUpToDate ? ' · up to date' : ''}
-        {:else}
-          {info.pairedLabel ?? 'a browser'}
-        {/if}
-        {#if info.lastCaptureAt != null}
-          <span class="last-seen">Last seen {ago(info.lastCaptureAt)}</span>
-        {/if}
-      </p>
-    {:else if paired}
-      <p class="state">
-        <span class="dot warn"></span>
-        No browser active
-      </p>
-      <p class="meta">
-        Paired {ago(info.pairedAt)}{#if scriptUpToDate} · userscript {info.scriptVersion} up to date{/if}
-      </p>
-    {:else}
-      <p class="state">
-        <span class="dot"></span>
-        Not connected
-      </p>
+<RailSection
+  id="browser-connection"
+  icon="browser"
+  {title}
+  indicator={error || info?.port === 0 || info?.pendingPair || info?.scriptUpdateAvailable
+    ? 'attention' : active ? 'online' : 'idle'}
+  bind:expanded
+  onCollapse={collapse}
+>
+  <section class="conn">
+    {#if error}
+      <p class="bad">{error}</p>
     {/if}
 
-    {#if info.pendingPair}
-      <div class="pair-req">
-        <p class="req-title">Browser wants to connect</p>
-        <p class="meta">{info.pendingPair.label ?? 'x.com userscript'}</p>
-        <div class="row">
-          <button class="primary small" onclick={approveRequest} disabled={pairActionBusy}>
-            Approve
-          </button>
-          <button class="ghost small" onclick={denyRequest} disabled={pairActionBusy}>
-            Deny
-          </button>
+    {#if info && info.port === 0}
+      <p class="bad">The capture receiver is not running — no browser can connect.</p>
+    {:else if !info}
+      <p class="meta">Asking the backend…</p>
+    {:else}
+      {#if active}
+        <p class="meta">
+          {#if info.scriptVersion}
+            Userscript {info.scriptVersion}{scriptUpToDate ? ' · up to date' : ''}
+          {:else}
+            {info.pairedLabel ?? 'a browser'}
+          {/if}
+          {#if info.lastCaptureAt != null}
+            <span class="last-seen">Last seen {ago(info.lastCaptureAt)}</span>
+          {/if}
+        </p>
+      {:else if paired}
+        <p class="meta">
+          Paired {ago(info.pairedAt)}{#if scriptUpToDate} · userscript {info.scriptVersion} up to date{/if}
+        </p>
+      {/if}
+
+      {#if info.pendingPair}
+        <div class="pair-req">
+          <p class="req-title">Browser wants to connect</p>
+          <p class="meta">{info.pendingPair.label ?? 'x.com userscript'}</p>
+          <div class="row">
+            <button class="primary small" onclick={approveRequest} disabled={pairActionBusy}>
+              Approve
+            </button>
+            <button class="ghost small" onclick={denyRequest} disabled={pairActionBusy}>
+              Deny
+            </button>
+          </div>
         </div>
-      </div>
-    {/if}
+      {/if}
 
-    {#if info.scriptUpdateAvailable}
-      <button class="primary wide" onclick={installScript}>
-        Update userscript ({info.scriptVersion} → {info.bundledScriptVersion})
-      </button>
-    {/if}
-    {#if installNote}
-      <p class="meta">{installNote}</p>
-    {/if}
-
-    {#if showCode}
-      <div class="code-row">
-        <div class="code">{info.formattedCode ?? '——'}</div>
-        {#if info.code}
-          <button class="ghost small" onclick={copyCode}>{codeCopied ? 'Copied' : 'Copy'}</button>
-        {/if}
-      </div>
-      <div class="ttl" aria-hidden="true">
-        <div class="ttl-fill" style="width: {ttlPct}%"></div>
-      </div>
-      <p class="meta">
-        {#if secondsLeft > 0}New code in {secondsLeft}s{:else}Rotating…{/if} · type it
-            into the xitter-dl menu on x.com
-      </p>
-      <p class="meta">Receiver {info.address}</p>
-      <div class="row">
-        <button class="ghost small" onclick={closeCode}>Done</button>
-        {#if !scriptUpToDate && !info.scriptUpdateAvailable}
-          <button class="ghost small" onclick={installScript}>
-            Install userscript (v{info.bundledScriptVersion})
-          </button>
-        {/if}
-      </div>
-    {:else if active}
-      <div class="row">
-        <button class="ghost small" onclick={openCode}>Add browser</button>
-        {#if !scriptUpToDate && !info.scriptUpdateAvailable}
-          <button class="ghost small" onclick={installScript}>
-            Install userscript (v{info.bundledScriptVersion})
-          </button>
-        {/if}
-        <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
-          {confirmUnpair ? 'Sure?' : 'Unpair'}
+      {#if info.scriptUpdateAvailable}
+        <button class="primary wide" onclick={installScript}>
+          Update userscript ({info.scriptVersion} → {info.bundledScriptVersion})
         </button>
-      </div>
-    {:else}
-      <button class="primary wide" onclick={openCode}>Connect browser</button>
-      <div class="row">
-        {#if !scriptUpToDate && !info.scriptUpdateAvailable}
-          <button class="ghost small" onclick={installScript}>
-            Install userscript (v{info.bundledScriptVersion})
-          </button>
-        {/if}
-        {#if paired}
+      {/if}
+      {#if installNote}
+        <p class="meta">{installNote}</p>
+      {/if}
+
+      {#if showCode}
+        <div class="code-row">
+          <div class="code">{info.formattedCode ?? '——'}</div>
+          {#if info.code}
+            <button class="ghost small" onclick={copyCode}>{codeCopied ? 'Copied' : 'Copy'}</button>
+          {/if}
+        </div>
+        <div class="ttl" aria-hidden="true">
+          <div class="ttl-fill" style="width: {ttlPct}%"></div>
+        </div>
+        <p class="meta">
+          {#if secondsLeft > 0}New code in {secondsLeft}s{:else}Rotating…{/if} · type it
+              into the xitter-dl menu on x.com
+        </p>
+        <p class="meta">Receiver {info.address}</p>
+        <div class="row">
+          <button class="ghost small" onclick={closeCode}>Done</button>
+          {#if !scriptUpToDate && !info.scriptUpdateAvailable}
+            <button class="ghost small" onclick={installScript}>
+              Install userscript (v{info.bundledScriptVersion})
+            </button>
+          {/if}
+        </div>
+      {:else if active}
+        <div class="row">
+          <button class="ghost small" onclick={openCode}>Add browser</button>
+          {#if !scriptUpToDate && !info.scriptUpdateAvailable}
+            <button class="ghost small" onclick={installScript}>
+              Install userscript (v{info.bundledScriptVersion})
+            </button>
+          {/if}
           <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
             {confirmUnpair ? 'Sure?' : 'Unpair'}
           </button>
-        {/if}
-      </div>
+        </div>
+      {:else}
+        <button class="primary wide" onclick={openCode}>Pair with code</button>
+        <div class="row">
+          {#if !scriptUpToDate && !info.scriptUpdateAvailable}
+            <button class="ghost small" onclick={installScript}>
+              Install userscript (v{info.bundledScriptVersion})
+            </button>
+          {/if}
+          {#if paired}
+            <button class="quiet" class:armed={confirmUnpair} onclick={unpairClick}>
+              {confirmUnpair ? 'Sure?' : 'Unpair'}
+            </button>
+          {/if}
+        </div>
+      {/if}
     {/if}
-  {/if}
-</section>
+  </section>
+</RailSection>
 
 <style>
   .last-seen {
@@ -384,37 +397,10 @@
   .conn {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 12px 14px;
+    gap: 8px;
   }
   p {
     margin: 0;
-  }
-  .state {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 14px;
-    font-weight: 700;
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex: none;
-    background: var(--text-secondary);
-  }
-  .dot.ok {
-    background: var(--repost);
-  }
-  .dot.warn {
-    background: #ffd400;
-  }
-  .ok {
-    color: var(--repost);
   }
   .bad {
     color: #f4212e;
@@ -429,6 +415,7 @@
   }
   .code-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
   }
@@ -439,6 +426,7 @@
     font-size: 19px;
     font-weight: 700;
     letter-spacing: 0.1em;
+    white-space: nowrap;
     user-select: all;
   }
   .ttl {

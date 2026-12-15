@@ -25,12 +25,13 @@
    * A move that would put a folder inside itself is refused by the backend,
    * which is where the cycle check lives; this side just shows the error.
    */
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { UNFILED_FILTER, type Category, type ClassifyProgress, type InferenceView } from './types';
   import * as api from './api';
+  import RailSection from './RailSection.svelte';
   import Icon from './Icon.svelte';
   import { formatCount } from './format';
-  import { activePostDrag, flashedCategory } from './postDrag.svelte';
+  import { activePostDrag, flashedCategory, settlingPostDrag } from './postDrag.svelte';
 
   interface Props {
     /** The folder being shown, or null for the whole library. */
@@ -54,7 +55,10 @@
   }
 
   let { active, total, unfiled = 0, onpick, onsettings, revision, onchanged, onreset, addRequest }: Props = $props();
+  let expanded = $state(false);
   const draggingPost = $derived(activePostDrag());
+  // Make every folder a drop target without changing the user's open/closed choice.
+  const reveal = $derived(!!draggingPost || !!settlingPostDrag()?.dropped);
   const flashCat = $derived(flashedCategory());
 
   let cats = $state<Category[]>([]);
@@ -399,14 +403,12 @@
 
   /** New folders land inside the open folder, which is where you are looking. */
   function startCreate() {
+    expanded = true;
     creating = active === UNFILED_FILTER ? null : active;
     draft = '';
     editing = undefined;
     error = null;
-    queueMicrotask(() => {
-      const el = document.querySelector<HTMLInputElement>('.cat-new input');
-      el?.focus();
-    });
+    void tick().then(() => panelEl?.querySelector<HTMLInputElement>('.cat-new input')?.focus());
   }
 
   async function submitCreate() {
@@ -639,12 +641,7 @@
 
 <svelte:window onpointermove={onMove} onpointerup={onUp} />
 
-<section class="panel" bind:this={panelEl}>
-  <header class="head" onpointerup={onHeaderPointerUp} role="presentation">
-    <h3>Categories</h3>
-    <button class="add" onclick={startCreate} title="New category inside {labelOf(active)}">+</button>
-  </header>
-
+{#snippet folderList()}
   {#if error}
     <p class="err">{error}</p>
   {/if}
@@ -902,6 +899,22 @@
     {/if}
     {#if note}<p class="note">{note}</p>{/if}
   </div>
+{/snippet}
+
+<section class="panel" bind:this={panelEl}>
+  <RailSection
+    id="folder-list"
+    title={running ? 'Filing posts…' : 'Folders'}
+    icon="folder"
+    bind:expanded
+    {reveal}
+    onHeaderRelease={onHeaderPointerUp}
+    children={folderList}
+  >
+    {#snippet extra()}
+      <button class="add" onclick={startCreate} title="New folder inside {labelOf(active)}" aria-label="New folder">+</button>
+    {/snippet}
+  </RailSection>
 
   {#if drag}
     <div
@@ -921,30 +934,7 @@
 </section>
 
 <style>
-  .panel {
-    position: relative;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 12px 16px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .head h3 {
-    margin: 0;
-    font-size: 17px;
-    line-height: 20px;
-    font-weight: 800;
-    flex: 1;
-  }
+  .panel { position: relative; }
 
   .add {
     border: 0;
@@ -952,7 +942,8 @@
     color: var(--text-secondary);
     font-size: 20px;
     line-height: 1;
-    padding: 2px 6px;
+    padding: 5px 9px;
+    margin-right: 6px;
     border-radius: 9999px;
     cursor: pointer;
   }
@@ -1015,12 +1006,10 @@
 
   .row.drop-hover {
     background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
-    box-shadow: inset 2px 0 var(--accent);
   }
 
   .row.drop-flash {
     background-color: color-mix(in srgb, var(--repost) 12%, var(--bg-elevated));
-    box-shadow: inset 2px 0 var(--repost);
   }
 
   .drop-badge {

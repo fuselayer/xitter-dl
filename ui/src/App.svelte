@@ -13,6 +13,7 @@
   import Tweet from './lib/Tweet.svelte';
   import Icon from './lib/Icon.svelte';
   import Snippet from './lib/Snippet.svelte';
+  import RailSection from './lib/RailSection.svelte';
   import Pairing from './lib/Pairing.svelte';
   import Categories from './lib/Categories.svelte';
   import Settings from './lib/Settings.svelte';
@@ -640,7 +641,7 @@
       brand, the one "page" this app has, and the two commands live here.
     -->
     <aside class="rail">
-      <div class="pin left-pin">
+      <div class="pin left-pin scroll">
         <div class="brand">
           <img src="/xitter-dl.svg" width="32" height="32" alt="" />
           <span class="wordmark">xitter-dl</span>
@@ -655,40 +656,38 @@
         </nav>
 
         <div class="rail-actions">
-          <!-- Connection lives here, not in the right rail: it is a state of the
-               app, not a sidebar module, and it changes on its own. -->
           <Pairing openSignal={connectSignal} />
-          <button class="ghost wide" onclick={() => (showImport = !showImport)}>
-            Import JSON
+          <button class="rail-link" aria-expanded={showImport} onclick={() => (showImport = !showImport)}>
+            <Icon name="importFile" size={21} /> Import JSON
           </button>
-          <button class="ghost wide" onclick={() => (showSettings = true)}>Settings</button>
+          <button class="rail-link" onclick={() => (showSettings = true)}>
+            <Icon name="settings" size={21} /> Settings
+          </button>
         </div>
 
-        <!-- Theme lives at the foot of the rail as a segmented control: the
-             native <select> it replaces was the last piece of default browser
-             chrome in the window. -->
         <div class="rail-foot">
-          <span class="foot-label">Theme</span>
-          <div class="theme-picker" role="radiogroup" aria-label="Theme">
-            {#each THEME_CHOICES as t (t.value)}
-              <button
-                class="theme-opt"
-                class:active={themeChoice === t.value}
-                role="radio"
-                aria-checked={themeChoice === t.value}
-                title={t.label}
-                onclick={() => (themeChoice = t.value)}
-              >
-                {t.value === 'system'
-                  ? 'Auto'
-                  : t.value === 'light'
-                    ? 'Light'
-                    : t.value === 'lights-out'
-                      ? 'Black'
-                      : t.label}
-              </button>
-            {/each}
-          </div>
+          <RailSection title="Theme" id="theme-options" icon="theme">
+            <div class="theme-picker" role="radiogroup" aria-label="Theme">
+              {#each THEME_CHOICES as t (t.value)}
+                <button
+                  class="theme-opt"
+                  class:active={themeChoice === t.value}
+                  role="radio"
+                  aria-checked={themeChoice === t.value}
+                  title={t.label}
+                  onclick={() => (themeChoice = t.value)}
+                >
+                  {t.value === 'system'
+                    ? 'Auto'
+                    : t.value === 'light'
+                      ? 'Light'
+                      : t.value === 'lights-out'
+                        ? 'Black'
+                        : t.label}
+                </button>
+              {/each}
+            </div>
+          </RailSection>
         </div>
       </div>
     </aside>
@@ -856,7 +855,7 @@
       thing the old full-width sections got wrong.
     -->
     <aside class="rail">
-      <div class="pin right-pin scroll">
+      <div class="pin right-rail">
         <div class="searchwrap">
           <Icon name="search" size={16} />
           <input
@@ -882,75 +881,72 @@
           </div>
         {/if}
 
-        {#if showImport}
-          <section class="panel">
-            <header class="panel-head">
-              <h3>Import a payload</h3>
-              <button class="panel-x" onclick={() => { showImport = false; importNote = null; }} title="Close">×</button>
-            </header>
-            <p class="hint">
-              Paste the JSON of a captured GraphQL response — a whole bookmarks
-              page, a <code>TweetDetail</code>, or a single
-              <code>tweet_results.result</code>. Nothing is sent anywhere; this
-              is parsed and stored locally.
-            </p>
-            <textarea
-              bind:value={importText}
-              placeholder={'{"data":{"tweetResult":{"result":{ … }}}}'}
-              spellcheck="false"
-            ></textarea>
-            <div class="import-actions">
-              <button class="primary" onclick={doImport} disabled={importBusy || !importText.trim()}>
-                {importBusy ? 'Importing…' : 'Import'}
-              </button>
-              {#if importNote}<span class="note">{importNote}</span>{/if}
-            </div>
-          </section>
-        {/if}
+        <div class="right-pin scroll">
+          {#if showImport}
+            <section class="panel">
+              <header class="panel-head">
+                <h3>Import JSON</h3>
+                <button class="panel-x" onclick={() => { showImport = false; importNote = null; }} title="Close">×</button>
+              </header>
+              <p class="hint">Paste the JSON response for a bookmarks page or a single post. The import runs locally.</p>
+              <textarea
+                bind:value={importText}
+                placeholder={'{"data":{"tweetResult":{"result":{ … }}}}'}
+                spellcheck="false"
+              ></textarea>
+              <div class="import-actions">
+                <button class="primary" onclick={doImport} disabled={importBusy || !importText.trim()}>
+                  {importBusy ? 'Importing…' : 'Import'}
+                </button>
+                {#if importNote}<span class="note">{importNote}</span>{/if}
+              </div>
+            </section>
+          {/if}
 
-        <Categories
-          active={activeCategory}
-          total={libraryStats?.bookmarks ?? 0}
-          unfiled={libraryStats?.unfiled ?? 0}
-          onpick={pickCategory}
-          onsettings={() => (showSettings = true)}
-          revision={inferenceRevision}
-          onchanged={() => (categoriesRevision += 1)}
-          onreset={() => {
-            folderCache.clear();
-            void refresh(true);
-          }}
-          addRequest={addFolderSignal}
-        />
+          <div class="sections">
+            <Categories
+              active={activeCategory}
+              total={libraryStats?.bookmarks ?? 0}
+              unfiled={libraryStats?.unfiled ?? 0}
+              onpick={pickCategory}
+              onsettings={() => (showSettings = true)}
+              revision={inferenceRevision}
+              onchanged={() => (categoriesRevision += 1)}
+              onreset={() => {
+                folderCache.clear();
+                void refresh(true);
+              }}
+              addRequest={addFolderSignal}
+            />
 
-        {#if libraryStats}
-          <section class="panel">
-            <h3>Library</h3>
-            <dl class="stats">
-              <div class="stat"><dt>Bookmarks</dt><dd>{formatCount(libraryStats.bookmarks)}</dd></div>
-              <div class="stat"><dt>Unfiled</dt><dd>{formatCount(libraryStats.unfiled)}</dd></div>
-              <div class="stat"><dt>Posts</dt><dd>{formatCount(libraryStats.posts)}</dd></div>
-              <div class="stat"><dt>Authors</dt><dd>{formatCount(libraryStats.authors)}</dd></div>
-              <div class="stat"><dt>Media items</dt><dd>{formatCount(libraryStats.media)}</dd></div>
-              {#if libraryStats.removed > 0}
-                <div class="stat"><dt>No longer present</dt><dd>{formatCount(libraryStats.removed)}</dd></div>
-              {/if}
-            </dl>
-          </section>
-        {/if}
+            {#if libraryStats}
+              <RailSection title="Library" id="library-stats" icon="library">
+                <dl class="stats">
+                  <div class="stat"><dt>Bookmarks</dt><dd>{formatCount(libraryStats.bookmarks)}</dd></div>
+                  <div class="stat"><dt>Unfiled</dt><dd>{formatCount(libraryStats.unfiled)}</dd></div>
+                  <div class="stat"><dt>Posts</dt><dd>{formatCount(libraryStats.posts)}</dd></div>
+                  <div class="stat"><dt>Authors</dt><dd>{formatCount(libraryStats.authors)}</dd></div>
+                  <div class="stat"><dt>Media items</dt><dd>{formatCount(libraryStats.media)}</dd></div>
+                  {#if libraryStats.removed > 0}
+                    <div class="stat"><dt>No longer present</dt><dd>{formatCount(libraryStats.removed)}</dd></div>
+                  {/if}
+                </dl>
+                <p class="colophon">Bookmarks are stored on this device.</p>
+              </RailSection>
+            {/if}
 
-        <section class="panel">
-          <h3>Shortcuts</h3>
-          <div class="keys">
-            <span class="keyrow"><kbd>Drag</kbd> Tweet onto a folder (<kbd>Shift</kbd> to move)</span>
-            <span class="keyrow"><kbd>Ctrl</kbd> + click Tag / file a post</span>
-            <span class="keyrow"><kbd>/</kbd> Focus search</span>
-            <span class="keyrow">Use "double quotes" to find an exact phrase</span>
-            <span class="keyrow"><kbd>Esc</kbd> Clear search, close panels</span>
+            <RailSection title="Shortcuts" id="shortcuts" icon="keyboard">
+              <div class="keys">
+                <span class="keyrow"><kbd>Drag</kbd> File a post in a folder</span>
+                <span class="keyrow"><kbd>Shift</kbd> Drag to move a post</span>
+                <span class="keyrow"><kbd>Ctrl</kbd> Click to choose folders</span>
+                <span class="keyrow"><kbd>/</kbd> Focus search</span>
+                <span class="keyrow">Use "double quotes" to find an exact phrase</span>
+                <span class="keyrow"><kbd>Esc</kbd> Clear search or close a dialog</span>
+              </div>
+            </RailSection>
           </div>
-        </section>
-
-        <p class="colophon">Bookmarks are stored on this device.</p>
+        </div>
       </div>
     </aside>
   </div>
@@ -1081,6 +1077,8 @@
     top: 0;
   }
 
+  .left-pin > *, .right-pin > * { flex-shrink: 0; }
+
   .left-pin {
     height: 100vh;
     display: flex;
@@ -1089,12 +1087,24 @@
     padding: 12px 24px 20px 16px;
   }
 
-  .right-pin {
+  .right-rail {
     max-height: 100vh;
     display: flex;
     flex-direction: column;
     gap: 16px;
-    padding: 8px 16px 24px 24px;
+    padding-top: 8px;
+  }
+
+  .searchwrap, .search-scope {
+    flex: none;
+    margin: 0 16px 0 24px;
+  }
+
+  .right-pin {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 0 16px 24px 24px;
   }
 
   .brand {
@@ -1137,28 +1147,29 @@
   .rail-actions {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-top: 12px;
-    padding: 0 4px;
+    margin-top: 8px;
   }
 
-  .wide {
-    width: 100%;
-  }
-
-  .rail-foot {
-    margin-top: auto;
+  .rail-link {
     display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 0 8px;
+    align-items: center;
+    min-height: 48px;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    font: inherit;
+    font-weight: 600;
   }
 
-  .foot-label {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text-secondary);
+  .rail-link:hover { background: var(--bg-hover); }
+  .rail-foot { margin-top: auto; }
+
+  .sections {
+    border: 1px solid var(--border);
+    border-radius: 16px;
   }
+
+  .sections > :global(.section) { border-top: 1px solid var(--border); }
 
   .theme-picker {
     display: grid;
@@ -1167,7 +1178,11 @@
     padding: 3px;
     border-radius: 10px;
     border: 1px solid var(--border);
-    background: var(--bg-elevated);
+    background: var(--bg);
+  }
+
+  @media (max-width: 1020px) {
+    .theme-picker { grid-template-columns: 1fr 1fr; }
   }
 
   .theme-opt {
@@ -1456,7 +1471,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    background: var(--bg-elevated);
+    background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 9999px;
     padding: 0 16px;
@@ -1503,7 +1518,7 @@
   /* ── sidebar cards ──────────────────────────────────────────────────── */
 
   .panel {
-    background: var(--bg-elevated);
+    background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 16px;
     padding: 12px 16px 16px;
@@ -1541,14 +1556,6 @@
     font-size: 13px;
     line-height: 17px;
     color: var(--text-secondary);
-  }
-
-  code {
-    font-family: var(--font-mono);
-    font-size: 12px;
-    background: var(--bg-active);
-    padding: 1px 4px;
-    border-radius: 4px;
   }
 
   textarea {
@@ -1632,8 +1639,7 @@
   }
 
   .colophon {
-    margin: 0;
-    padding: 0 8px;
+    margin: 10px 0 0;
     font-size: 12px;
     color: var(--text-secondary);
   }
